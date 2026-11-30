@@ -222,7 +222,81 @@ public class AgentConversationService {
                     session.getKnowledgeScope(),content));
             if(options.isPresent())return options.get();
         }
+        if(discovery!=null&&discovery.nonRole(runKey))return nonRoleAnswer(runKey,answer);
         return withMixedCatalog(runKey,answer);
+    }
+
+    private String nonRoleAnswer(String runKey,String answer){
+        var plan=retrievalPlans.find(runKey);
+        var scope=discovery.scopeHints(runKey);
+        if(plan.isEmpty()){
+            if(retrievalPlans.hasNonRoleEvidence(runKey,"discovery","NON_ROLE_REFERENCE_CHANGED","history",null))
+                return "上轮资料版本已变化或当前无法访问，请重新查询后再继续。";
+            if(retrievalPlans.hasNonRoleEvidence(runKey,"discovery","NON_ROLE_EMPTY_SEARCH","skill",null))
+                return "本次在可见的已发布 Skill 中未找到这个名称。可以提供完整名称或 Skill key。";
+            if(retrievalPlans.hasNonRoleEvidence(runKey,"discovery","NON_ROLE_AMBIGUOUS","skill",null))
+                return "找到多个同名 Skill，请提供要查询的 Skill key。";
+            if(Boolean.TRUE.equals(scope.get("priorNonRole"))&&retrievalPlans.priorNonRoleReferences(runKey).stream()
+                    .map(ref->ref.kind()+":"+Objects.toString(ref.docId(),Long.toString(ref.id())))
+                    .distinct().count()>1)
+                return "上轮涉及多份资料。请告诉我想继续看哪一份，可以用资料标题或推荐顺序指定。";
+            if(Boolean.TRUE.equals(scope.get("requiresTask")))
+                return "本次未能确认检索任务，暂时无法核实资料。";
+            return answer;
+        }
+        var missing=new ArrayList<String>();
+        int done=0;
+        for(var task:plan.get().tasks()){
+            String kind=task.resourceKind();
+            boolean complete=switch(kind){
+                case "RECOMMEND" -> retrievalPlans.hasNonRoleEvidence(runKey,task.taskId(),"NON_ROLE_RECOMMENDATION",null,null);
+                case "SKILL_READ" -> retrievalPlans.hasNonRoleEvidence(runKey,task.taskId(),"NON_ROLE_SKILL_READ",null,null);
+                default -> retrievalPlans.hasNonRoleEvidence(runKey,task.taskId(),"NON_ROLE_WIKI_READ",null,null)
+                        ||retrievalPlans.hasNonRoleEvidence(runKey,task.taskId(),"NON_ROLE_FEISHU_READ",null,null);
+            };
+            if(complete)done++;
+            else missing.add("RECOMMEND".equals(kind)?"Skill 推荐":"SKILL_READ".equals(kind)?"Skill 说明":"知识正文核实");
+        }
+        if(done==0&&plan.get().tasks().stream().allMatch(task->
+                retrievalPlans.hasNonRoleEvidence(runKey,task.taskId(),"NON_ROLE_EMPTY_SEARCH",null,null)
+                        &&!retrievalPlans.hasNonRoleEvidence(runKey,task.taskId(),"NON_ROLE_SEARCH",null,null)))
+            return "本次在指定范围内未检索到匹配的资料。";
+        if(done==0&&plan.get().tasks().stream().allMatch(task->
+                retrievalPlans.hasNonRoleEvidence(runKey,task.taskId(),"NON_ROLE_SEARCH","knowledge",null)))
+            return "本次已在指定范围内检索，暂未找到能够核实问题的正文。";
+        if(done==0)return "本次未能完成"+String.join("、",new LinkedHashSet<>(missing))+"，暂时没有可核实的结果。";
+        var sources=retrievalPlans.nonRoleSources(runKey);
+        var links=new LinkedHashMap<String,String>();
+        for(var source:sources){
+            if(source.get("sourceUrl") instanceof String url
+                    &&(url.startsWith("/")&&!url.startsWith("//")||url.startsWith("https://")||url.startsWith("http://"))
+                    &&!url.matches(".*[\\s<>()].*")){
+                String title=Objects.toString(source.get("title"),"查看原文").replaceAll("[\\[\\]\\r\\n]"," ");
+                links.putIfAbsent(url,title);
+            }
+        }
+        String formatted=AgentAnswerPresentation.cleanVerified(answer,links.keySet());
+        var tasks=plan.get().tasks();
+        if(tasks.size()==1&&done==1&&"SKILL_READ".equals(tasks.get(0).resourceKind())
+                &&!retrievalPlans.hasNonRoleEvidence(runKey,tasks.get(0).taskId(),"NON_ROLE_SKILL_SUBSTANTIVE",null,null)){
+            String title=sources.stream().map(source->Objects.toString(source.get("title"),""))
+                    .filter(name->!name.isBlank()).findFirst().orElse("该 Skill");
+            formatted="已找到已发布的「"+title+"」。现有说明未提供足够细节，暂无法核实它是否支持你问的用法。";
+        }
+        if(!missing.isEmpty()){
+            String partial="本轮已完成部分任务。尚未完成"+String.join("、",new LinkedHashSet<>(missing))+"。";
+            if(missing.size()>0&&plan.get().tasks().stream().anyMatch(t->!"RECOMMEND".equals(t.resourceKind())
+                    &&!retrievalPlans.hasNonRoleEvidence(runKey,t.taskId(),"NON_ROLE_WIKI_READ",null,null)
+                    &&!retrievalPlans.hasNonRoleEvidence(runKey,t.taskId(),"NON_ROLE_FEISHU_READ",null,null)
+                    &&!retrievalPlans.hasNonRoleEvidence(runKey,t.taskId(),"NON_ROLE_SKILL_READ",null,null)))formatted=partial;
+            else formatted=partial+"\n\n"+formatted;
+        }
+        if(!links.isEmpty()){
+            var text=new StringBuilder(formatted).append("\n\n**已核实的来源**");
+            links.forEach((url,title)->text.append("\n- [").append(title).append("](").append(url).append(')'));
+            return text.toString();
+        }
+        return formatted;
     }
 
     private String resourceKey(RetrievalPlanner.Task task,Map<String,Object> item){

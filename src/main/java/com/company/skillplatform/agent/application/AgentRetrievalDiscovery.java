@@ -26,14 +26,24 @@ public class AgentRetrievalDiscovery {
         this.db=db;this.store=store;this.roles=roles;this.json=json;this.catalogs=catalogs;this.metrics=metrics;
     }
 
+    @org.springframework.beans.factory.annotation.Value("${agent.retrieval.non-role-optimization-enabled:false}")
+    private boolean nonRoleOptimization;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.company.skillplatform.skill.application.SkillService skills;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.company.skillplatform.wiki.application.WikiDocumentService wiki;
+
     static final Set<String> DISCOVERY_TOOLS=Set.of("user.context.read","role.resolve","retrieval.plan.read",
             "retrieval.task.propose","knowledge.search","wiki.search","wiki.read","skill.search","skill.detail",
             "skill.file.read","feishu.search","feishu.read");
 
     public Map<String,Object> begin(String runKey,String question,boolean exactRoleMention){
         String text=RoleNameMatcher.normalize(question);
-        boolean context=text.matches("(?s).*(?:上下文|项目背景|项目资料).*");
+        String contextText=nonRoleOptimization?NonRoleQueryPolicy.withoutExcludedContext(text):text;
+        boolean context=contextText.matches("(?s).*(?:上下文|项目背景|项目资料).*");
         boolean followUp=isFollowUp(text);
+        boolean nonRoleFollowUp=followUp||text.contains("里面");
         boolean roleRequested=exactRoleMention||context||(followUp&&!store.priorReferences(runKey).isEmpty())||text.matches("(?s).*(?:项目组|外部角色|该角色|这个角色|开发角色).*");
         boolean exclude=text.matches("(?s).*(?:不要|禁止|无需|不用|不需要|请勿|别)(?:给我|再|额外|主动){0,2}推荐.{0,12}(?:skill|技能).*");
         var plan=new LinkedHashMap<String,Object>();
@@ -43,6 +53,10 @@ public class AgentRetrievalDiscovery {
         plan.put("constraints",exclude?List.of("EXCLUDE_SKILL_OUTPUT"):List.of());
         plan.put("allowedCapabilities",DISCOVERY_TOOLS.stream().sorted().toList());
         plan.put("hints",Map.of("roleRequested",roleRequested,"projectContext",context,"followUp",followUp));
+        if(nonRoleOptimization) {
+            var scope=NonRoleQueryPolicy.hints(question,roleRequested,nonRoleFollowUp&&store.hasPriorNonRole(runKey));
+            if(!scope.isEmpty())plan.put("scopeHints",scope);
+        }
         plan.put("tasks",List.of());plan.put("modelAdvice",Map.of("status","SKIPPED"));
         store.insert(runKey,plan,3);
         return plan;
@@ -59,6 +73,43 @@ public class AgentRetrievalDiscovery {
                 """,(rs,row)->rs.getString(1),run.runRef());
         if(current.size()!=1||!isFollowUp(RoleNameMatcher.normalize(current.get(0))))return List.of();
         return store.priorReferences(run.runRef()).stream().limit(30).filter(ref->live(run,ref)).toList();
+    }
+
+    public List<RetrievalPlanStore.NonRoleReference> nonRoleHistory(AgentRun run){
+        var messages=db.query("""
+                SELECT m.content FROM agent_run r JOIN agent_message m ON m.run_id=r.id AND m.role='USER'
+                WHERE r.run_key=?
+                """,(rs,row)->rs.getString(1),run.runRef());
+        if(messages.isEmpty())return List.of();
+        String text=RoleNameMatcher.normalize(messages.get(0));
+        if(!isFollowUp(text)&&!text.contains("里面"))return List.of();
+        var previous=store.priorNonRoleReferences(run.runRef());
+        var visible=previous.stream().filter(ref->nonRoleReferenceLive(run,ref)).toList();
+        if(visible.isEmpty()&&!previous.isEmpty())
+            store.recordNonRole(run.runRef(),"discovery","NON_ROLE_REFERENCE_CHANGED","history","","",Map.of());
+        return visible;
+    }
+
+    private boolean nonRoleReferenceLive(AgentRun run,RetrievalPlanStore.NonRoleReference ref){
+        try{
+            if("SKILL".equals(ref.kind())){
+                if(!skills.isCurrentAssistantSkill(ref.skillKey(),ref.id(),ref.version()))return false;
+                if(ref.ordinal()==0)return true;
+                return Boolean.TRUE.equals(db.queryForObject("""
+                        SELECT EXISTS(SELECT 1 FROM skill_artifact a JOIN platform p ON p.id=a.platform_id
+                          WHERE a.skill_version_id=? AND a.status='AVAILABLE' AND (? IS NULL OR p.platform_key=?)
+                            AND (? IS NULL OR a.os_type IN (?,'ANY')))
+                        """,Boolean.class,ref.version(),run.platform(),run.platform(),run.osType(),run.osType()));
+            }
+            if("FEISHU".equals(ref.kind()))return !"PLATFORM_PUBLIC_ONLY".equals(run.knowledgeScope())
+                    &&!"PLATFORM_ONLY".equals(scopeHints(run.runRef()).get("sourcePolicy"));
+            boolean platform="PLATFORM".equals(ref.audience());
+            if(!platform&&"PLATFORM_PUBLIC_ONLY".equals(run.knowledgeScope()))return false;
+            var current=wiki.get(ref.id(),run.userId(),platform);
+            var version=db.queryForObject("SELECT id FROM wiki_document_revision WHERE document_id=? AND revision_no=?",
+                    Long.class,ref.id(),current.revisionNo());
+            return Objects.equals(version,ref.version())&&Objects.equals(current.knowledgeCategory(),ref.category());
+        }catch(BusinessException|org.springframework.security.access.AccessDeniedException e){return false;}
     }
 
     private boolean live(AgentRun run,RetrievalPlanStore.PriorReference ref) {
@@ -168,8 +219,28 @@ public class AgentRetrievalDiscovery {
         return Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM agent_run_intent_plan p WHERE p.run_key=? AND
                   (JSON_EXTRACT(p.retrieval_plan_json,'$.hints.roleRequested')=true OR
-                   EXISTS(SELECT 1 FROM agent_run_role_resolution c WHERE c.run_key=p.run_key)))
+                   (NOT COALESCE(JSON_EXTRACT(p.retrieval_plan_json,'$.scopeHints.explicitNonRole')=true,false)
+                     AND EXISTS(SELECT 1 FROM agent_run_role_resolution c WHERE c.run_key=p.run_key))))
                 """,Boolean.class,runKey));
+    }
+
+    public Map<String,Object> scopeHints(String runKey){
+        return store.scopeHints(runKey);
+    }
+
+    public boolean nonRole(String runKey){
+        return Boolean.TRUE.equals(scopeHints(runKey).get("enabled"))&&!roleRequired(runKey);
+    }
+
+    public void countNonRoleProposal(String runKey, List<Proposal> proposals){
+        if(!nonRole(runKey)||!discovering(runKey)||proposals==null||proposals.stream().anyMatch(p->p==null||p.roleId()!=0))return;
+        int changed=db.update("""
+                UPDATE agent_run_intent_plan SET retrieval_plan_json=JSON_SET(retrieval_plan_json,'$.nonRoleAttempts',
+                    COALESCE(JSON_EXTRACT(retrieval_plan_json,'$.nonRoleAttempts'),0)+1)
+                WHERE run_key=? AND status='EXPLORE'
+                  AND COALESCE(JSON_EXTRACT(retrieval_plan_json,'$.nonRoleAttempts'),0)<2
+                """,runKey);
+        if(changed!=1&&discovering(runKey))throw nonRoleError("NON_ROLE_PROPOSAL_LIMIT",null,"本轮提案修正次数已用完");
     }
 
     public Map<String,Object> search(AgentRun run,String name,String source,String mode,int limit){
@@ -210,11 +281,22 @@ public class AgentRetrievalDiscovery {
         var mentions=new ArrayList<QueryEntityResolver.Mention>();
         Set<String> ids=new HashSet<>();
         boolean catalog=true;
+        var scope=scopeHints(run.runRef());
+        boolean useNonRole=Boolean.TRUE.equals(scope.get("enabled"))&&!roleRequired(run.runRef())
+                &&proposals.stream().allMatch(p->p!=null&&p.roleId()==0);
+        if(Boolean.TRUE.equals(scope.get("fde"))&&!useNonRole)throw RetrievalScopeGuard.denied();
+        if(useNonRole)validateCoverage(scope,proposals);
         for(var p:proposals){
             if(p==null||p.resourceKind()==null||p.strategy()==null||p.taskId()==null||!p.taskId().matches("t[1-4]")||!ids.add(p.taskId())||
-                    !Set.of("DOCUMENT","SKILL","ASDM-TOOL","RECOMMEND","CATEGORY","CATEGORY_PREFER","SKILL_READ","ROLE_CATALOG").contains(p.resourceKind())||
+                    !Set.of("DOCUMENT","SKILL","ASDM-TOOL","RECOMMEND","CATEGORY","CATEGORY_PREFER","SKILL_READ","ROLE_CATALOG","KNOWLEDGE","WIKI_READ","FEISHU_READ").contains(p.resourceKind())||
                     !Set.of("CATALOG","SEMANTIC").contains(p.strategy())||!literal(question,p.actionEvidence()))
                 throw RetrievalScopeGuard.denied();
+            if(useNonRole){
+                tasks.add(validateNonRoleProposal(run,p,question,scope));
+                catalog=false;
+                continue;
+            }
+            if(Set.of("KNOWLEDGE","WIKI_READ","FEISHU_READ").contains(p.resourceKind()))throw RetrievalScopeGuard.denied();
             if("ROLE_CATALOG".equals(p.resourceKind())){
                 if(proposals.size()!=1||p.roleId()<=0||p.stage()!=null||p.category()!=null||p.referenceId()!=null
                         ||!"CATALOG".equals(p.strategy()))throw RetrievalScopeGuard.denied();
@@ -301,6 +383,7 @@ public class AgentRetrievalDiscovery {
         payload.put("schemaVersion",3);payload.put("retrievalState","CONFIRMED");payload.put("revision",revision+1);
         payload.put("provenance","DSH_INTERPRETED");payload.put("proposalIdentity",identity);
         payload.put("constraints",state.get("constraints"));payload.put("modelAdvice",state.get("modelAdvice"));
+        if(useNonRole)payload.put("scopeHints",scope);
         if(db.update("""
                 UPDATE agent_run_intent_plan SET status='READY', retrieval_plan_json=?, plan_revision=plan_revision+1,
                     intents_json=?, allowed_capabilities_json=?,allowed_artifacts_json=? WHERE run_key=? AND plan_revision=?
@@ -310,6 +393,81 @@ public class AgentRetrievalDiscovery {
         log.info("[Yanshu][AGENT] runKey={} route=DSH_DISCOVERY planRevision={} tasks={} modelAdviceStatus=SKIPPED",
                 run.runRef(),revision+1,tasks.stream().map(RetrievalPlanner.Task::resourceKind).toList());
         return payload;
+    }
+
+    private void validateCoverage(Map<String,Object> scope,List<Proposal> proposals){
+        boolean fde=Boolean.TRUE.equals(scope.get("fde"));
+        boolean hasFde=proposals.stream().anyMatch(p->"CATEGORY".equals(p.resourceKind())&&"FDE_WIKI".equals(p.category()));
+        if(fde&&!hasFde)
+            throw nonRoleError(Boolean.TRUE.equals(scope.get("strictFde"))?"NON_ROLE_SCOPE_STRICT_REQUIRED":"NON_ROLE_CATEGORY_REQUIRED",
+                    null,"FDE 任务必须使用 CATEGORY 和 FDE_WIKI");
+        if(fde&&proposals.stream().anyMatch(p->!("CATEGORY".equals(p.resourceKind())&&"FDE_WIKI".equals(p.category()))
+                &&!("RECOMMEND".equals(p.resourceKind())&&Boolean.TRUE.equals(scope.get("recommendation")))))
+            throw nonRoleError("NON_ROLE_SCOPE_STRICT_REQUIRED",null,"知识任务必须限于 FDE");
+        if(Boolean.TRUE.equals(scope.get("requireBoth"))&&proposals.stream().noneMatch(p->"RECOMMEND".equals(p.resourceKind())))
+            throw nonRoleError("NON_ROLE_TASK_MISSING",null,"同次提交 FDE 查询和 Skill 推荐");
+    }
+
+    private RetrievalPlanner.Task validateNonRoleProposal(AgentRun run,Proposal p,String question,Map<String,Object> scope){
+        String kind=p.resourceKind();
+        if(scope.get("exactSkillName") instanceof String title
+                &&(!"SKILL_READ".equals(kind)||p.roleEvidence()==null||!RoleNameMatcher.normalize(title).equals(RoleNameMatcher.normalize(p.roleEvidence()))))
+            throw nonRoleError("NON_ROLE_TARGET_UNRESOLVED",p.taskId(),"按原文精确查找指定 Skill，不能用通用知识替代");
+        if(!"SEMANTIC".equals(p.strategy())||p.resolutionId()!=null)
+            throw nonRoleError("NON_ROLE_SCOPE_INVALID",p.taskId(),"使用非角色语义任务");
+        if("RECOMMEND".equals(kind)){
+            if(!NonRoleQueryPolicy.recommendation(RoleNameMatcher.normalize(question))||p.category()!=null
+                    ||p.referenceId()!=null||p.candidateRef()!=null)
+                throw nonRoleError("NON_ROLE_RECOMMEND_EVIDENCE_REQUIRED",p.taskId(),"提供本轮推荐请求的原文");
+            String stage=p.stage();
+            Object expected=scope.get("stage");
+            if(stage!=null)com.company.skillplatform.skill.domain.DevelopmentStage.valueOf(stage);
+            if(expected!=null&&stage!=null&&!expected.equals(stage))
+                throw nonRoleError("NON_ROLE_STAGE_CONFLICT",p.taskId(),"使用岗位对应阶段 "+expected);
+            return new RetrievalPlanner.Task(p.taskId(),0,kind,null,expected==null?stage:expected.toString(),null,null,null,"SEMANTIC");
+        }
+        if(Set.of("SKILL_READ","WIKI_READ","FEISHU_READ").contains(kind)){
+            if(p.stage()!=null||p.category()!=null)throw RetrievalScopeGuard.denied();
+            return nonRoleTarget(run,p,question);
+        }
+        if(!Set.of("CATEGORY","CATEGORY_PREFER","KNOWLEDGE").contains(kind)||p.stage()!=null
+                ||p.referenceId()!=null||p.candidateRef()!=null)
+            throw nonRoleError("NON_ROLE_SCOPE_INVALID",p.taskId(),"使用 CATEGORY、CATEGORY_PREFER 或 KNOWLEDGE");
+        if(!"KNOWLEDGE".equals(kind)){
+            if(p.category()==null||!Set.of("FDE_WIKI","INTERNAL_KNOWLEDGE","PROJECT_CONTEXT","SKILL_TOOL","OTHER").contains(p.category())
+                    ||!literal(question,p.categoryEvidence()))
+                throw nonRoleError("NON_ROLE_CATEGORY_REQUIRED",p.taskId(),"提供分类及本轮原文证据");
+            if("FDE_WIKI".equals(p.category())&&(!"CATEGORY".equals(kind)||!namesCategory(p.category(),p.categoryEvidence())))
+                throw nonRoleError("NON_ROLE_SCOPE_STRICT_REQUIRED",p.taskId(),"FDE 范围使用 CATEGORY");
+        }else if(p.category()!=null)throw RetrievalScopeGuard.denied();
+        if(Boolean.TRUE.equals(scope.get("strictFde"))&&!("CATEGORY".equals(kind)&&"FDE_WIKI".equals(p.category())))
+            throw nonRoleError("NON_ROLE_SCOPE_STRICT_REQUIRED",p.taskId(),"只允许 FDE 知识任务");
+        return new RetrievalPlanner.Task(p.taskId(),0,kind,p.category(),null,null,null,null,"SEMANTIC");
+    }
+
+    private RetrievalPlanner.Task nonRoleTarget(AgentRun run,Proposal p,String question){
+        var ref=p.candidateRef()!=null?store.nonRoleCandidate(run.runRef(),p.candidateRef()):
+                store.priorNonRoleTarget(run.runRef(),p.referenceId(),question,p.resourceKind());
+        if(ref==null||("SKILL_READ".equals(p.resourceKind())&&!ref.kind().equals("SKILL"))
+                ||("WIKI_READ".equals(p.resourceKind())&&!ref.kind().equals("WIKI"))
+                ||("FEISHU_READ".equals(p.resourceKind())&&!ref.kind().equals("FEISHU")))
+            throw nonRoleError("NON_ROLE_TARGET_UNRESOLVED",p.taskId(),"请用工具查找目标或使用可信的上一轮信息");
+        if(p.candidateRef()!=null){
+            if(!literal(question,p.roleEvidence())||!List.of(RoleNameMatcher.normalize(ref.title()),RoleNameMatcher.normalize(ref.skillKey()))
+                    .contains(RoleNameMatcher.normalize(p.roleEvidence())))
+                throw nonRoleError("NON_ROLE_TARGET_UNRESOLVED",p.taskId(),"提供精确 Skill 名称或 key 的原文");
+        }
+        if(!nonRoleReferenceLive(run,ref))
+            throw nonRoleError("RETRIEVAL_VERSION_CHANGED",p.taskId(),"发布版本或可见性变化，请重新查询");
+        if("FEISHU".equals(ref.kind()))return new RetrievalPlanner.Task(p.taskId(),0,p.resourceKind(),null,null,
+                ref.referenceId(),null,ref.docId(),"SEMANTIC",ref.docType());
+        return new RetrievalPlanner.Task(p.taskId(),0,p.resourceKind(),ref.category(),null,
+                ref.id(),ref.version(),ref.skillKey(),"SEMANTIC",ref.audience());
+    }
+
+    private BusinessException nonRoleError(String code,String task,String message){
+        metrics.counter("agent.retrieval.nonrole.proposal.rejected","code",code).increment();
+        return new BusinessException(code,(task==null?"":task+" ") + message,HttpStatus.CONFLICT);
     }
 
     private RetrievalPlanStore.PriorReference prior(AgentRun run,Proposal p,String question) {
@@ -395,5 +553,5 @@ public class AgentRetrievalDiscovery {
     public void expire(){db.update("DELETE FROM agent_run_role_resolution WHERE expires_at<=NOW(3) LIMIT 1000");}
 
     public record Proposal(String taskId,long roleId,String resolutionId,String resourceKind,String category,
-                           String strategy,String roleEvidence,String actionEvidence,String categoryEvidence,String stage,Long referenceId){}
+                           String strategy,String roleEvidence,String actionEvidence,String categoryEvidence,String stage,Long referenceId,Long candidateRef){}
 }

@@ -17,6 +17,13 @@ public class RetrievalScopeGuard {
     public RetrievalScopeGuard(RetrievalPlanStore plans){this.plans=plans;}
 
     public void authorize(AgentRun run,String capability) {
+        var hints=discovery==null?java.util.Map.of():discovery.scopeHints(run.runRef());
+        if(Boolean.TRUE.equals(hints.get("enabled"))){
+            if("PLATFORM_ONLY".equals(hints.get("sourcePolicy"))&&capability.startsWith("feishu."))throw conflict(capability);
+            if(Boolean.TRUE.equals(hints.get("fde"))&&discovery.discovering(run.runRef())
+                    &&Set.of("knowledge.search","wiki.search","wiki.read","feishu.search","feishu.read").contains(capability))
+                throw conflict(capability);
+        }
         if(discovery!=null&&discovery.discovering(run.runRef())){
             if(!AgentRetrievalDiscovery.DISCOVERY_TOOLS.contains(capability)
                     ||(discovery.roleRequired(run.runRef())&&!Set.of("user.context.read","role.resolve","retrieval.plan.read","retrieval.task.propose").contains(capability)))
@@ -44,6 +51,9 @@ public class RetrievalScopeGuard {
     private boolean allows(RetrievalPlanner.Task task,String capability){
         return switch(task.resourceKind()){
             case "CATEGORY_PREFER" -> Set.of("knowledge.search","wiki.read","feishu.search","feishu.read").contains(capability);
+            case "KNOWLEDGE" -> Set.of("knowledge.search","wiki.read","wiki.search").contains(capability);
+            case "WIKI_READ" -> "wiki.read".equals(capability);
+            case "FEISHU_READ" -> "feishu.read".equals(capability);
             case "CATEGORY" -> Set.of("knowledge.search","wiki.read").contains(capability);
             case "DOCUMENT" -> WIKI.contains(capability);
             case "RECOMMEND" -> SKILL.contains(capability);

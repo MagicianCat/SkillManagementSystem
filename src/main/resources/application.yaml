@@ -253,6 +253,7 @@ skill-platform:
 agent:
   retrieval:
     v3-enabled: ${AGENT_RETRIEVAL_V3_ENABLED:false}
+    non-role-optimization-enabled: ${AGENT_RETRIEVAL_NON_ROLE_OPTIMIZATION_ENABLED:false}
   intent:
     endpoint: ${DECISION_MODEL_BASE_URL:https://tai.taikang.com}
     api-key: ${DECISION_MODEL_API_KEY:}

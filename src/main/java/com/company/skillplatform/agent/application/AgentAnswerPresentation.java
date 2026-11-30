@@ -53,6 +53,14 @@ public final class AgentAnswerPresentation {
         return output.append(prose(value.substring(last))).toString();
     }
 
+    public static String cleanVerified(String text,java.util.Set<String> urls){
+        if(text==null)return "";
+        for(String url:urls){
+            text=text.replaceAll(Pattern.quote(url)+"([，。；：、！？）]+)\\)",Matcher.quoteReplacement(url+")")+"$1");
+        }
+        return text;
+    }
+
     public static Map<String,Object> recommendationItem(Map<String,Object> input) {
         var item=new java.util.LinkedHashMap<>(input);
         for(String field:java.util.List.of("reason","description","displayName")){

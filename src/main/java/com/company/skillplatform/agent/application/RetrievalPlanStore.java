@@ -3,6 +3,7 @@ package com.company.skillplatform.agent.application;
 import com.company.skillplatform.knowledge.application.StructuredCatalogService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.*;
+import com.company.skillplatform.knowledge.application.RoleNameMatcher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,6 +22,7 @@ public class RetrievalPlanStore {
         if(recommend)capabilities.addAll(List.of("skill.search","skill.detail","skill.file.read","recommendation.submit"));
         boolean enterprise=plan.tasks().stream().anyMatch(task->"CATEGORY_PREFER".equals(task.resourceKind()));
         if(enterprise)capabilities.addAll(List.of("feishu.search","feishu.read"));
+        else if(plan.tasks().stream().anyMatch(task->"FEISHU_READ".equals(task.resourceKind())))capabilities.add("feishu.read");
         if(general)capabilities.clear();
         var result=new LinkedHashMap<String,Object>();
         result.put("schemaVersion",2);
@@ -107,6 +109,115 @@ public class RetrievalPlanStore {
         return Optional.ofNullable(db.queryForObject("SELECT plan_revision FROM agent_run_intent_plan WHERE run_key=?",
                 Integer.class,runKey)).orElse(0);
     }
+
+    public Map<String,Object> scopeHints(String runKey){
+        if(runKey==null)return Map.of();
+        return db.query("""
+                SELECT JSON_EXTRACT(retrieval_plan_json,'$.scopeHints') FROM agent_run_intent_plan
+                WHERE run_key=? AND schema_version=3
+                """,(rs,row)->rs.getString(1),runKey).stream().filter(Objects::nonNull).findFirst()
+                .map(this::decodeMap).orElseGet(Map::of);
+    }
+
+    private Map<String,Object> decodeMap(String value){
+        try{return json.readValue(value,new com.fasterxml.jackson.core.type.TypeReference<>(){});}
+        catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new IllegalStateException(e);}
+    }
+
+    public long recordNonRole(String run,String task,String kind,String object,String version,String audience,
+                              Map<String,Object> data){
+        db.update("""
+                INSERT INTO agent_run_retrieval_evidence(run_key,task_id,evidence_kind,object_key,version_key,audience,metadata_json)
+                VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE metadata_json=VALUES(metadata_json)
+                """,run,task,kind,object,version,audience,encode(data));
+        return db.queryForObject("""
+                SELECT id FROM agent_run_retrieval_evidence
+                WHERE run_key=? AND task_id=? AND evidence_kind=? AND object_key=? AND version_key=? AND audience=?
+                """,Long.class,run,task,kind,object,version,audience);
+    }
+
+    public boolean hasNonRoleEvidence(String run,String task,String kind,String object,String version){
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM agent_run_retrieval_evidence WHERE run_key=? AND task_id=? AND evidence_kind=?
+                  AND (? IS NULL OR object_key=?) AND (? IS NULL OR version_key=?))
+                """,Boolean.class,run,task,kind,object,object,version,version));
+    }
+
+    public Map<String,Object> nonRoleMetadata(String run,String task,String kind,String object,String version){
+        return db.query("""
+                SELECT metadata_json FROM agent_run_retrieval_evidence
+                WHERE run_key=? AND task_id=? AND evidence_kind=? AND object_key=? AND version_key=? LIMIT 1
+                """,(rs,row)->decodeMap(rs.getString(1)),run,task,kind,object,version).stream().findFirst().orElse(Map.of());
+    }
+
+    public Map<String,Object> priorFeishuSource(String run,long referenceId){
+        return db.query("""
+                SELECT e.metadata_json FROM agent_run cur JOIN agent_run prev
+                  ON prev.session_id=cur.session_id AND prev.run_no=cur.run_no-1
+                JOIN agent_run_retrieval_evidence e ON e.run_key=prev.run_key
+                WHERE cur.run_key=? AND prev.status='SUCCEEDED' AND e.id=? AND e.evidence_kind='NON_ROLE_FEISHU_READ'
+                """,(rs,row)->decodeMap(rs.getString(1)),run,referenceId).stream().findFirst().orElse(Map.of());
+    }
+
+    public boolean hasPriorNonRole(String run){return !priorNonRoleReferences(run).isEmpty();}
+
+    public List<NonRoleReference> priorNonRoleReferences(String run){
+        return db.query("""
+                SELECT e.id,e.evidence_kind,e.object_key,e.version_key,e.audience,e.metadata_json
+                FROM agent_run cur JOIN agent_run prev ON prev.session_id=cur.session_id AND prev.run_no=cur.run_no-1
+                JOIN agent_run_retrieval_evidence e ON e.run_key=prev.run_key
+                WHERE cur.run_key=? AND prev.status='SUCCEEDED'
+                  AND e.evidence_kind IN ('NON_ROLE_WIKI_READ','NON_ROLE_RECOMMENDED','NON_ROLE_SKILL_READ','NON_ROLE_FEISHU_READ')
+                ORDER BY e.id LIMIT 40
+                """,(rs,row)->reference(rs),run).stream().distinct().toList();
+    }
+
+    public NonRoleReference nonRoleCandidate(String run,long id){
+        return db.query("""
+                SELECT id,evidence_kind,object_key,version_key,audience,metadata_json
+                FROM agent_run_retrieval_evidence WHERE run_key=? AND id=? AND evidence_kind='NON_ROLE_SKILL_CANDIDATE'
+                  AND JSON_EXTRACT(metadata_json,'$.exact')=true
+                """,(rs,row)->reference(rs),run,id).stream().findFirst().orElse(null);
+    }
+
+    public NonRoleReference priorNonRoleTarget(String run,Long ref,String question,String kind){
+        if(ref==null)return null;
+        String text=RoleNameMatcher.normalize(question);
+        var ordinal=java.util.regex.Pattern.compile("第\\s*([一二三四五1-5])\\s*[个项篇]").matcher(text);
+        String targetKind=switch(kind){
+            case "SKILL_READ" -> "SKILL";
+            case "FEISHU_READ" -> "FEISHU";
+            default -> "WIKI";
+        };
+        var prior=priorNonRoleReferences(run).stream().filter(r->targetKind.equals(r.kind())).toList();
+        if(ordinal.find()){
+            String n=ordinal.group(1);
+            int number="一二三四五".contains(n)?"一二三四五".indexOf(n)+1:Integer.parseInt(n);
+            prior=prior.stream().filter(r->r.ordinal()==number).toList();
+        }else if(!text.matches("(?s).*(?:刚才|上面|上一轮|里面|这篇|那篇|这个|那个).*"))return null;
+        return prior.size()==1&&prior.get(0).referenceId()==ref?prior.get(0):null;
+    }
+
+    private NonRoleReference reference(java.sql.ResultSet rs) throws java.sql.SQLException {
+        var m=decodeMap(rs.getString(6));
+        if("NON_ROLE_FEISHU_READ".equals(rs.getString(2)))
+            return new NonRoleReference(rs.getLong(1),"FEISHU",0,0,null,null,null,null,0,
+                    rs.getString(3),rs.getString(4));
+        return new NonRoleReference(rs.getLong(1),"NON_ROLE_WIKI_READ".equals(rs.getString(2))?"WIKI":"SKILL",
+                rs.getLong(3),rs.getLong(4),rs.getString(5),(String)m.get("title"),(String)m.get("skillKey"),
+                (String)m.get("category"),m.get("ordinal") instanceof Number n?n.intValue():0,null,null);
+    }
+
+    public List<Map<String,Object>> nonRoleSources(String run){
+        return db.query("""
+                SELECT metadata_json FROM agent_run_retrieval_evidence
+                WHERE run_key=? AND evidence_kind IN ('NON_ROLE_WIKI_READ','NON_ROLE_SKILL_READ','NON_ROLE_FEISHU_READ')
+                ORDER BY id LIMIT 12
+                """,(rs,row)->decodeMap(rs.getString(1)),run);
+    }
+
+    public record NonRoleReference(long referenceId,String kind,long id,long version,String audience,
+                                   String title,String skillKey,String category,int ordinal,String docId,String docType){}
 
     public Optional<RetrievalPlanner.Plan> priorCatalog(String runKey) {
         return db.query("""

@@ -15,6 +15,90 @@ import com.company.skillplatform.audit.application.AuditService;import com.compa
  @org.springframework.beans.factory.annotation.Autowired public SkillService(SkillRepository s,SkillCategoryRepository c,SkillTagRepository t,SkillOwnerRepository o,SkillTagRelationRepository tr,SkillVersionRepository v,SkillSourceRevisionRepository rev,SkillFileIndexRepository fi,IamUserRepository u,OrgTeamMemberRepository tm,AuditService a,SemanticVersionPolicy vp){skills=s;categories=c;tags=t;owners=o;tagRelations=tr;versions=v;revisions=rev;fileIndexes=fi;users=u;teamMembers=tm;audit=a;versionPolicy=vp;}
  @PreAuthorize("hasAuthority('skill:browse')")@Transactional(readOnly=true)public Page<SkillView> search(String keyword,Pageable pageable){Long uid=currentUserId();Specification<SkillEntity> spec=(root,q,cb)->{List<jakarta.persistence.criteria.Predicate> p=new ArrayList<>();if(keyword!=null&&!keyword.isBlank())p.add(cb.or(cb.like(root.get("skillKey"),"%"+keyword+"%"),cb.like(root.get("displayName"),"%"+keyword+"%")));addVisibility(p,root,q,cb,uid);return cb.and(p.toArray(jakarta.persistence.criteria.Predicate[]::new));};return skills.findAll(spec,pageable).map(this::view);}
  @PreAuthorize("hasAuthority('skill:browse')")@Transactional(readOnly=true)public Page<SkillView> search(String keyword,Long categoryId,String tag,String platform,String osType,String lifecycleStatus,Long ownerId,String developmentStage,String status,Pageable pageable){Long uid=currentUserId();Set<DevelopmentStage> stages=parseDevelopmentStages(developmentStage);SkillStatus skillStatus=parseSkillStatus(status);Specification<SkillEntity> spec=(root,q,cb)->{List<jakarta.persistence.criteria.Predicate> p=new ArrayList<>();addVisibility(p,root,q,cb,uid);if(keyword!=null&&!keyword.isBlank())p.add(cb.or(cb.like(root.get("skillKey"),"%"+keyword+"%"),cb.like(root.get("displayName"),"%"+keyword+"%")));if(!stages.isEmpty())p.add(root.get("developmentStage").in(stages));if(skillStatus!=null)p.add(cb.equal(root.get("status"),skillStatus));if(categoryId!=null)p.add(cb.equal(root.get("category").get("id"),categoryId));if(lifecycleStatus!=null&&!lifecycleStatus.isBlank())p.add(cb.equal(root.get("latestPublishedVersion").get("lifecycleStatus"),LifecycleStatus.valueOf(lifecycleStatus.toUpperCase())));if(ownerId!=null){var sq=q.subquery(Long.class);var o=sq.from(SkillOwnerEntity.class);sq.select(o.get("skill").get("id")).where(cb.equal(o.get("user").get("id"),ownerId));p.add(root.get("id").in(sq));}if(tag!=null&&!tag.isBlank()){var sq=q.subquery(Long.class);var tr=sq.from(SkillTagRelationEntity.class);sq.select(tr.get("skill").get("id")).where(cb.equal(tr.get("tag").get("tagKey"),tag));p.add(root.get("id").in(sq));}if((platform!=null&&!platform.isBlank())||(osType!=null&&!osType.isBlank())){var matching=q.subquery(Long.class);var c=matching.from(SkillVersionCompatibilityEntity.class);List<jakarta.persistence.criteria.Predicate> cp=new ArrayList<>();cp.add(cb.equal(c.get("version").get("id"),root.get("latestPublishedVersion").get("id")));if(platform!=null&&!platform.isBlank())cp.add(cb.equal(c.get("platform").get("platformKey"),platform.toUpperCase()));if(osType!=null&&!osType.isBlank()){var requestedOs=com.company.skillplatform.compatibility.domain.OsType.valueOf(osType.toUpperCase());cp.add(cb.or(cb.equal(c.get("osType"),requestedOs),cb.equal(c.get("osType"),com.company.skillplatform.compatibility.domain.OsType.ANY)));}matching.select(c.get("version").get("skill").get("id")).where(cb.and(cp.toArray(jakarta.persistence.criteria.Predicate[]::new)));var configured=q.subquery(Long.class);var configuredCompatibility=configured.from(SkillVersionCompatibilityEntity.class);configured.select(configuredCompatibility.get("version").get("skill").get("id")).where(cb.equal(configuredCompatibility.get("version").get("id"),root.get("latestPublishedVersion").get("id")));p.add(cb.or(cb.not(cb.exists(configured)),cb.exists(matching)));}return cb.and(p.toArray(jakarta.persistence.criteria.Predicate[]::new));};return skills.findAll(spec,pageable).map(this::view);}
+ @PreAuthorize("hasAuthority('skill:browse')")
+ @Transactional(readOnly=true)
+ public Page<AssistantSkill> searchAssistantSkills(String keyword,String platform,String os,String stage,boolean exact,Pageable page){
+  String term=keyword==null?"":keyword.strip().toLowerCase(Locale.ROOT);
+  if(term.length()>200||exact&&term.isEmpty())throw new IllegalArgumentException("Invalid Skill keyword");
+  Long user=currentUserId();
+  var stages=parseDevelopmentStages(stage);
+  boolean publicOnly=hasPlatformPublicAuthority();
+  Specification<SkillEntity> spec=(root,q,cb)->{
+   var filters=new ArrayList<jakarta.persistence.criteria.Predicate>();
+   addVisibility(filters,root,q,cb,user);
+   filters.add(cb.equal(root.get("status"),SkillStatus.ACTIVE));
+   var membership=q.subquery(Long.class);
+   var member=membership.from(com.company.skillplatform.user.infrastructure.entity.OrgTeamMemberEntity.class);
+   membership.select(member.get("team").get("id")).where(cb.equal(member.get("user").get("id"),user),
+           cb.equal(member.get("status"),"ACTIVE"),cb.equal(member.get("team").get("status"),"ACTIVE"));
+   var version=q.subquery(Long.class);
+   var v=version.from(SkillVersionEntity.class);
+   var approved=publicOnly?cb.conjunction():cb.and(cb.equal(root.get("scopeType"),"PLATFORM"),
+           cb.or(cb.isNull(root.get("originTeamId")),cb.not(root.get("originTeamId").in(membership))));
+   var versionId=cb.<Long>selectCase().when(approved,root.get("latestPlatformApprovedVersion").get("id"))
+           .otherwise(root.get("latestPublishedVersion").get("id"));
+   var rules=new ArrayList<jakarta.persistence.criteria.Predicate>();
+   rules.add(cb.equal(v.get("id"),versionId));
+   rules.add(v.get("lifecycleStatus").in(LifecycleStatus.PUBLISHED,LifecycleStatus.DEPRECATED));
+   if(!exact){
+    var artifact=version.subquery(Long.class);
+    var a=artifact.from(com.company.skillplatform.artifact.infrastructure.entity.SkillArtifactEntity.class);
+    var target=new ArrayList<jakarta.persistence.criteria.Predicate>();
+    target.add(cb.equal(a.get("version").get("id"),v.get("id")));
+    target.add(cb.equal(a.get("status"),"AVAILABLE"));
+    if(platform!=null)target.add(cb.equal(a.get("platform").get("platformKey"),platform));
+    if(os!=null)target.add(a.get("osType").in(os,"ANY"));
+    artifact.select(a.get("id")).where(target.toArray(jakarta.persistence.criteria.Predicate[]::new));
+    rules.add(cb.exists(artifact));
+    if(!stages.isEmpty())filters.add(root.get("developmentStage").in(stages));
+   }
+   version.select(v.get("id")).where(rules.toArray(jakarta.persistence.criteria.Predicate[]::new));
+   filters.add(cb.exists(version));
+   if(!term.isEmpty()){
+    var key=cb.lower(root.get("skillKey"));
+    var name=cb.lower(root.get("displayName"));
+    var exactMatch=cb.or(cb.equal(key,term),cb.equal(name,term));
+    if(exact)filters.add(exactMatch);
+    else {
+     String pattern="%"+term.replace("!","!!").replace("%","!%").replace("_","!_")+"%";
+     var title=cb.or(cb.like(key,pattern,'!'),cb.like(name,pattern,'!'));
+     filters.add(cb.or(title,cb.like(cb.lower(root.get("description")),pattern,'!')));
+     if(!Long.class.equals(q.getResultType()))
+      q.orderBy(cb.asc(cb.<Integer>selectCase().when(exactMatch,0).when(title,1).otherwise(2)),cb.asc(key));
+    }
+   }else if(!Long.class.equals(q.getResultType()))q.orderBy(cb.asc(root.get("skillKey")));
+   return cb.and(filters.toArray(jakarta.persistence.criteria.Predicate[]::new));
+  };
+  return skills.findAll(spec,page).map(value->new AssistantSkill(view(value),assistantVersion(value).getId()));
+ }
+
+ @Transactional(readOnly=true)
+ public long currentAssistantVersion(String key){
+  var value=skill(key);
+  var version=assistantVersion(value);
+  if(!visible(value,currentUserId())||value.getStatus()!=SkillStatus.ACTIVE||version==null
+          ||!Set.of(LifecycleStatus.PUBLISHED,LifecycleStatus.DEPRECATED).contains(version.getLifecycleStatus()))
+   throw notFound("SKILL_NOT_FOUND");
+  return version.getId();
+ }
+
+ @Transactional(readOnly=true)
+ public boolean isCurrentAssistantSkill(String key,long id,long version){
+  var value=skills.findBySkillKey(key).orElse(null);
+  if(value==null||!Objects.equals(value.getId(),id)||value.getStatus()!=SkillStatus.ACTIVE||!visible(value,currentUserId()))return false;
+  var current=assistantVersion(value);
+  return current!=null&&Objects.equals(current.getId(),version)
+          &&Set.of(LifecycleStatus.PUBLISHED,LifecycleStatus.DEPRECATED).contains(current.getLifecycleStatus());
+ }
+
+ private SkillVersionEntity assistantVersion(SkillEntity value){
+  return "PLATFORM".equals(value.getScopeType())&&(hasPlatformPublicAuthority()
+          ||!isActiveTeamMember(value.getOriginTeamId(),currentUserId()))?
+          value.getLatestPlatformApprovedVersion():value.getLatestPublishedVersion();
+ }
+
+ public record AssistantSkill(SkillView skill,long versionId){}
+
  @PreAuthorize("hasAuthority('skill:upload')")@Transactional public SkillView create(CreateCommand c,Long actorId,String requestId){long t0=System.nanoTime();if(c.skillKey()==null||!c.skillKey().matches(KEY_PATTERN))throw bad("INVALID_SKILL_KEY","Invalid skill key");if(skills.existsBySkillKey(c.skillKey()))throw bad("SKILL_KEY_EXISTS","Skill key already exists",HttpStatus.CONFLICT);String sourceUrl=normalizeSourceUrl(c.sourceUrl());IamUserEntity actor=user(actorId);if(c.teamId()==null){if(!hasAdminAuthority())throw bad("TEAM_REQUIRED","A team is required for member-created Skills",HttpStatus.FORBIDDEN);}else if(!hasAdminAuthority()&&(teamMembers==null||teamMembers.findByUserId(actorId).stream().noneMatch(m->"ACTIVE".equals(m.getStatus())&&"ACTIVE".equals(m.getTeam().getStatus())&&c.teamId().equals(m.getTeam().getId()))))throw bad("TEAM_MEMBER_REQUIRED","Active team membership required",HttpStatus.FORBIDDEN);List<Long> requested=c.ownerUserIds()==null||c.ownerUserIds().isEmpty()?List.of(actorId):c.ownerUserIds();if(!hasAdminAuthority()&&requested.stream().anyMatch(id->!Objects.equals(id,actorId)))throw bad("OWNER_ASSIGNMENT_FORBIDDEN","Only administrators may assign other skill owners",HttpStatus.FORBIDDEN);SkillCategoryEntity category=category(c.categoryId());SkillEntity skill=new SkillEntity(c.skillKey(),c.displayName(),c.description(),sourceUrl,category,actor);skill.assignTeam(c.teamId());skill=skills.save(skill);int index=0;for(Long id:new LinkedHashSet<>(requested))owners.save(new SkillOwnerEntity(skill,user(id),index++==0?OwnerType.PRIMARY:OwnerType.MAINTAINER));replaceTags(skill,c.tagIds());audit.success("SKILL_CREATED",actor,"SKILL",skill.getId(),requestId,null,Map.of("skillKey",skill.getSkillKey(),"teamId",c.teamId()==null?"PLATFORM":c.teamId()),Map.of());log.info("event=skill.created requestId={} actorId={} skillKey={} skillId={} developmentStage={} durationMs={}",requestId,actorId,skill.getSkillKey(),skill.getId(),skill.getDevelopmentStage(),elapsed(t0));return view(skill);}
  @PreAuthorize("hasAuthority('skill:browse')")@Transactional(readOnly=true)public SkillView get(String key){SkillEntity value=skill(key);if(!visible(value,currentUserId()))throw notFound("SKILL_NOT_FOUND");return view(value);}
  @PreAuthorize("hasAuthority('skill:browse')")@Transactional(readOnly=true)public void assertVisible(String key,Long userId){SkillEntity value=skill(key);if(!visible(value,userId))throw notFound("SKILL_NOT_FOUND");}
