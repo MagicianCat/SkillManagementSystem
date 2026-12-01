@@ -2,7 +2,7 @@ package com.company.skillplatform.storage.domain;
 
 import java.io.InputStream;
 
-/** Storage boundary; domain/application code never depends on the MinIO SDK. */
+/** Storage boundary; domain and application code remain independent of storage SDKs. */
 public interface ObjectStoragePort {
     void put(String objectKey, InputStream content, long size, String contentType);
     InputStream get(String objectKey);

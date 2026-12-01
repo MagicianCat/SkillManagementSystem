@@ -12,6 +12,7 @@ target/
 
 ### Local runtime artifacts ###
 .runtime/
+/data/storage-sync/
 
 ### Eclipse ###
 .apt_generated

@@ -240,11 +240,45 @@ skill-platform:
       access-ttl: ${JWT_ACCESS_TTL:30m}
       refresh-ttl: ${JWT_REFRESH_TTL:7d}
   storage:
+    active-instance: ${STORAGE_ACTIVE_INSTANCE:${STORAGE_PROVIDER:minio}}
     minio:
       endpoint: ${MINIO_ENDPOINT:http://127.0.0.1:9000}
       access-key: ${MINIO_ACCESS_KEY:minioadmin}
-      secret-key: ${MINIO_SECRET_KEY}
+      secret-key: ${MINIO_SECRET_KEY:}
       bucket: ${MINIO_BUCKET:skill-management}
+    instances:
+      cos-public:
+        provider: cos
+        cloud: public
+        region: ${COS_REGION:ap-guangzhou}
+        bucket: ${COS_BUCKET:}
+        endpoint-mode: sdk-default
+        protocol: https
+        secret-id: ${COS_SECRET_ID:}
+        secret-key: ${COS_SECRET_KEY:}
+      cos-tce:
+        provider: cos
+        cloud: tce
+        region: ${TCE_COS_REGION:}
+        bucket: ${TCE_COS_BUCKET:}
+        endpoint-mode: custom
+        bucket-endpoint: ${TCE_COS_BUCKET_ENDPOINT:}
+        service-endpoint: ${TCE_COS_SERVICE_ENDPOINT:}
+        protocol: ${TCE_COS_PROTOCOL:https}
+        secret-id: ${TCE_COS_SECRET_ID:}
+        secret-key: ${TCE_COS_SECRET_KEY:}
+    switch:
+      dataset-id: ${STORAGE_DATASET_ID:}
+      bootstrap-source: ${STORAGE_BOOTSTRAP_SOURCE:minio}
+      new-dataset: ${STORAGE_NEW_DATASET:false}
+      enroll-target: ${STORAGE_ENROLL_TARGET:}
+      synthetic-poc: ${STORAGE_SYNTHETIC_POC:false}
+      synthetic-minio-bucket: ${STORAGE_SYNTHETIC_MINIO_BUCKET:}
+      deployment-environment: ${STORAGE_DEPLOYMENT_ENVIRONMENT:local}
+      allowed-instances: ${STORAGE_ALLOWED_INSTANCES:}
+      allow-target-prune: ${STORAGE_ALLOW_TARGET_PRUNE:false}
+      deadline: ${STORAGE_SYNC_DEADLINE:30m}
+      spool-dir: ${STORAGE_SYNC_SPOOL_DIR:./data/storage-sync}
   upload:
     max-expanded-size: ${UPLOAD_MAX_EXPANDED_SIZE:200MB}
     max-file-count: ${UPLOAD_MAX_FILE_COUNT:2000}
