@@ -118,7 +118,8 @@ public class AgentConversationService {
             if(members!=null&&members.size()>1)text.append(" · ").append(String.join("、",members));
             text.append("\n");
         }
-        text.append("\n[打开资源目录](/agent?catalogRun=").append(runKey).append("&catalogId=").append(task.taskId()).append(")");
+        String catalogUrl="/agent?catalogRun="+runKey+"&catalogId="+task.taskId();
+        text.append("\n[打开资源目录](").append(catalogUrl).append(")");
         return text.toString();
     }
     private void dispatch(String runKey,Long owner){
@@ -343,9 +344,11 @@ public class AgentConversationService {
 
     private void completeRun(String runKey,String rawAnswer){
         String answer=AgentAnswerPresentation.clean(rawAnswer);
+        var catalogRecommendation=new LinkedHashMap<String,Object>();
         if(!Boolean.TRUE.equals(completionTransaction.execute(tx->{
             if(runs.completeActiveRun(runKey,java.time.Instant.now())!=1)return false;
             AgentRunEntity run=runs.findByRunKey(runKey).orElseThrow();
+            catalogRecommendation.putAll(persistCatalogRecommendation(run));
             long sequence=messages.countBySession(run.getSession())+1;
             messages.save(new AgentMessageEntity(run.getSession(),run,sequence,"ASSISTANT",answer,"COMPLETE"));
             return true;
@@ -355,7 +358,58 @@ public class AgentConversationService {
             log.info("[Yanshu][AGENT] runKey={} clarificationReason=ROLE_SCOPE_UNCONFIRMED",runKey);
         }
         recordRun(runKey,"SUCCESS",null);
+        if(!catalogRecommendation.isEmpty())events.publish(runKey,"recommendation.completed",catalogRecommendation);
         events.publish(runKey,"run.completed",Map.of("runKey",runKey,"message",answer));
+    }
+
+    private Map<String,Object> persistCatalogRecommendation(AgentRunEntity run){
+        if(retrievalPlans==null)return Map.of();
+        String runKey=run.getRunKey();
+        var plan=retrievalPlans.find(runKey).orElse(null);
+        if(plan==null)return Map.of();
+        var session=run.getSession();
+        var items=new LinkedHashMap<String,Map<String,Object>>();
+        for(var task:plan.tasks()){
+            if(!"SKILL".equals(task.resourceKind())||!plan.isCatalog(task))continue;
+            for(int index=0;;index++){
+                var page=catalogs.list(session.getOwnerUserId(),session.getKnowledgeScope(),task.roleId(),"SKILL",null,index,50);
+                for(var row:page.items()){
+                    String key=(String)row.get("skillKey");
+                    var item=new LinkedHashMap<String,Object>();
+                    item.put("skillKey",key);
+                    item.put("displayName",row.get("title"));
+                    item.put("versionId",row.get("versionId"));
+                    item.put("version",row.get("version"));
+                    item.put("description",row.get("description"));
+                    item.put("detailPath",row.get("sourceUrl"));
+                    if(session.getPlatform()!=null)item.put("platform",session.getPlatform());
+                    if(session.getOsType()!=null)item.put("osType",session.getOsType());
+                    items.putIfAbsent(key,item);
+                }
+                if((index+1L)*page.pageSize()>=page.total())break;
+            }
+        }
+        if(items.isEmpty())return Map.of();
+        var existing=recommendations.findByRunRef(runKey);
+        String summary=existing.map(AgentRecommendationEntity::getSummary).orElse("当前角色的已发布 Skill");
+        existing.ifPresent(rec->{
+            try {
+                Map<String,Object> previous=json.readValue(rec.getPayload(),new TypeReference<>(){});
+                if(previous.get("items") instanceof List<?> results)
+                    for(Object result:results){
+                        Map<String,Object> item=json.convertValue(result,new TypeReference<>(){});
+                        if(item.get("skillKey") instanceof String key)items.putIfAbsent(key,item);
+                    }
+            } catch(com.fasterxml.jackson.core.JsonProcessingException e){
+                throw new IllegalStateException("Cannot read Agent recommendation",e);
+            }
+        });
+        var cards=items.values().stream().map(AgentAnswerPresentation::recommendationItem).toList();
+        Map<String,Object> result=Map.of("summary",summary,"status","VALID","items",cards);
+        String payload=retrievalPlans.encode(result);
+        if(existing.isPresent())existing.get().updatePayload(payload);
+        else recommendations.save(new AgentRecommendationEntity(runKey,run,summary,"VALID",payload));
+        return result;
     }
     private void failRun(String runKey,String code,String message){AgentRunEntity run=runs.findByRunKey(runKey).orElseThrow();if(!List.of("PENDING","RUNNING").contains(run.getStatus()))return;run.failed(code,message);runs.save(run);recordRun(runKey,"FAILED",code);events.publish(runKey,"run.failed",Map.of("runKey",runKey,"code",code,"message",message));}
     private void recordRun(String runKey,String outcome,String code){if(ops==null)return;var fact=new OpsEventService.Event("agent-run:"+runKey+":"+outcome,"agent.run.terminal","AGENT","run",outcome,"GLOBAL",code,runKey,null,null,null,null,null);if("FAILED".equals(outcome))ops.recordFailure(fact);else ops.record(fact);}

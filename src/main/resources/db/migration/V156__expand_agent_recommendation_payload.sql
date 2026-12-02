@@ -1,0 +1,1 @@
+ALTER TABLE agent_recommendation MODIFY COLUMN payload MEDIUMTEXT NOT NULL;

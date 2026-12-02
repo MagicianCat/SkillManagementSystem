@@ -100,32 +100,87 @@ public class ExternalResourceAdminService {
     }
 
     public SkillPreparation prepareSkill(Long versionId,String requestedKey) {
-        Map<String,Object> v = versionOfType(versionId,"SKILL");
-        try (InputStream in=storage.get((String)v.get("object_key"))) {
+        Map<String,Object> source=versionOfType(versionId,"SKILL");
+        try (InputStream in=storage.get((String)source.get("object_key"))) {
             var archive=skillZip.validate(in);
-            String markdown=new String(archive.files().get("SKILL.md"),StandardCharsets.UTF_8);
-            String key=null;
-            for (String line:markdown.split("\\R",40)) {
-                if (line.startsWith("name:")) { key=line.substring(5).trim().replaceAll("^[\"']|[\"']$", ""); break; }
-            }
-            if (key!=null && !key.matches("^[a-z0-9]+(-[a-z0-9]+)*$")) key=null;
-            String checkedKey=requestedKey==null||requestedKey.isBlank()?key:requestedKey;
-            var existing=checkedKey==null?null:skillRepository.findBySkillKey(checkedKey).orElse(null);
-            return new SkillPreparation(key,archive.files().size(),existing!=null,existing==null?null:existing.getId(),existing==null||existing.getActiveDraftVersion()==null?null:existing.getActiveDraftVersion().getId());
+            var bound=db.query("""
+                    SELECT s.skill_key FROM external_import_record i
+                    JOIN external_resource_version v ON v.id=i.resource_version_id
+                    JOIN skill s ON s.id=i.target_id
+                    WHERE v.resource_id=? AND i.target_type='SKILL' AND i.result='SUCCESS'
+                    ORDER BY i.id DESC LIMIT 1
+                    """,(rs,index)->rs.getString(1),source.get("resource_id")).stream().findFirst();
+            String key=bound.orElseGet(()->{
+                var identity=db.queryForMap("SELECT source_system,external_resource_id,name resource_name FROM external_resource WHERE id=?",
+                        source.get("resource_id"));
+                return newSkillKey(identity,archive.files().get("SKILL.md"));
+            });
+            if(requestedKey!=null&&!requestedKey.isBlank()&&!key.equals(requestedKey))
+                throw bad("SKILL_KEY_MISMATCH","Skill Key 已由来源资源绑定，请重新解析并使用返回的 Key");
+            var existing=bound.isEmpty()?null:skillRepository.findBySkillKey(key).orElseThrow();
+            return new SkillPreparation(key,archive.files().size(),existing!=null,existing==null?null:existing.getId(),
+                    existing==null||existing.getActiveDraftVersion()==null?null:existing.getActiveDraftVersion().getId());
         } catch (IOException ex) { throw bad("STORAGE_ERROR","读取 ZIP 失败"); }
     }
 
+    SkillPreparation prepareSkillForImport(Long versionId) {
+        db.queryForObject("""
+                SELECT r.id FROM external_resource r JOIN external_resource_version v ON v.resource_id=r.id
+                WHERE v.id=? FOR UPDATE
+                """,Long.class,versionId);
+        return prepareSkill(versionId);
+    }
+
+    private String newSkillKey(Map<String,Object> source,byte[] markdown) {
+        String base=java.util.Arrays.stream(new String(markdown,StandardCharsets.UTF_8).split("\\R",40))
+                .filter(line->line.startsWith("name:")).map(line->line.substring(5).trim().replaceAll("^[\"']|[\"']$",""))
+                .filter(name->name.matches("[a-z0-9]+(?:-[a-z0-9]+)*")).findFirst()
+                .orElseGet(()->slug((String)source.get("resource_name")));
+        String resourceId=(String)source.get("external_resource_id");
+        String id=slug(resourceId);
+        String identity=source.get("source_system")+"\n"+resourceId;
+        String suffix=id.equals(resourceId)&&id.length()<=58?id:
+                trimSlug(id,45)+"-"+shortHash(identity);
+        String candidate=joinKey(base,suffix);
+        if(!skillRepository.existsBySkillKey(candidate))return candidate;
+        candidate=joinKey(base,trimSlug(id,45)+"-"+shortHash(identity));
+        if(skillRepository.existsBySkillKey(candidate))
+            throw bad("SKILL_KEY_EXISTS","外部资源生成的 Skill Key 已占用");
+        return candidate;
+    }
+
+    private static String slug(String text) {
+        String value=text.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9]+","-").replaceAll("^-|-$","");
+        return value.isEmpty()?"skill":value;
+    }
+
+    private static String trimSlug(String text,int length) {
+        return text.substring(0,Math.min(length,text.length())).replaceAll("-$","");
+    }
+
+    private static String joinKey(String base,String suffix) {
+        return trimSlug(base,63-suffix.length())+"-"+suffix;
+    }
+
+    private static String shortHash(String identity) {
+        try {
+            var digest=java.security.MessageDigest.getInstance("SHA-256").digest(identity.getBytes(StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest,0,6);
+        } catch(java.security.NoSuchAlgorithmException e){throw new IllegalStateException(e);}
+    }
+
     public SkillImportResult importSkill(Long versionId, SkillImportRequest request, Long actorId, String requestId) {
-        Map<String,Object> sourceVersion=versionOfType(versionId,"SKILL");
-        if (request==null || request.skillKey()==null || !request.skillKey().matches("^[a-z0-9]+(-[a-z0-9]+)*$")) throw bad("INVALID_SKILL_KEY","请填写合法的 Skill Key");
-        var preparation=prepareSkill(versionId);
-        if (preparation.skillKey()!=null && !preparation.skillKey().equals(request.skillKey())) throw bad("SKILL_KEY_MISMATCH","Skill Key 与 SKILL.md 不一致");
-        Download raw=download(versionId);
+        if(request==null||request.skillKey()==null) throw bad("INVALID_SKILL_KEY","请使用接口返回的 Skill Key");
         return transactions.execute(status -> {
+            var preparation=prepareSkillForImport(versionId);
+            if(!preparation.skillKey().equals(request.skillKey()))
+                throw bad("SKILL_KEY_MISMATCH","Skill Key 已由来源资源绑定，请重新解析并使用返回的 Key");
+            Map<String,Object> sourceVersion=versionOfType(versionId,"SKILL");
+            Download raw=download(versionId);
             List<Map<String,Object>> prior=db.queryForList("SELECT target_id FROM external_import_record WHERE resource_version_id=? AND target_type='SKILL' AND result='SUCCESS' ORDER BY id DESC LIMIT 1",versionId);
             if (!prior.isEmpty() && !request.reimport()) throw bad("ALREADY_IMPORTED","该版本已导入；重新导入请明确确认");
-            var existing=skillRepository.findBySkillKey(request.skillKey()).orElse(null);
-            if (existing!=null && !request.confirmExisting()) throw bad("SKILL_KEY_EXISTS","同 Key 已存在，请明确确认");
+            var existing=preparation.exists()?skillRepository.findById(preparation.skillId()).orElseThrow():null;
+            if (existing!=null && !request.confirmExisting()) throw bad("SKILL_KEY_EXISTS","该来源资源已绑定 Skill，请确认更新");
             String subStageKey=(String)sourceVersion.get("sub_stage_key");
             Long categoryId=request.categoryId();
             if (subStageKey!=null) {

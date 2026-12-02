@@ -80,7 +80,7 @@ public class StructuredCatalogService {
                     +RESOURCES+WIKI+" JOIN wiki_document_revision rev ON rev.id=d.current_revision_id AND rev.document_id=d.id "
                     +where+"r.resource_type='DOCUMENT' AND d.status='ACTIVE' AND d.team_id IN (:teams) AND (:category IS NULL OR d.knowledge_category=:category) AND (:parent IS NULL OR d.parent_id=:parent) AND (:keyword IS NULL OR d.title LIKE :keyword ESCAPE '!')"
                     +") entries) ranked WHERE rn=1";
-            case "SKILL" -> "SELECT DISTINCT s.id,s.display_name title,sv.id versionId,s.skill_key skillKey "
+            case "SKILL" -> "SELECT DISTINCT s.id,s.display_name title,sv.id versionId,s.skill_key skillKey,sv.version version,LEFT(s.description,240) description "
                     +RESOURCES+SKILL+where+SKILL_VISIBLE;
             case "ASDM-TOOL" -> "SELECT DISTINCT a.id,ps.approved_title title,a.resource_version_id versionId,d.id wikiId "
                     +RESOURCES+WIKI+ASDM+PLATFORM+where+ASDM_VISIBLE+"""

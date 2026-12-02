@@ -192,11 +192,9 @@ public class ExternalBulkImportService {
         if (completed(jobId,resourceId,version,null)) return;
         try {
             Long target=transactions.execute(status -> {
-                var parsed=imports.prepareSkill(version);
+                var preparation=imports.prepareSkillForImport(version);
                 String name=String.valueOf(resource.get("name"));
-                String key=parsed.skillKey()==null?name:parsed.skillKey();
-                if (!key.matches("^[a-z0-9]+(-[a-z0-9]+)*$")) throw bad("INVALID_SKILL_KEY", "SKILL.md name 与资源名称均不是合法 Skill Key");
-                var preparation=parsed.skillKey()==null?imports.prepareSkill(version,key):parsed;
+                String key=preparation.skillKey();
                 if (!preparation.exists()) {
                     String subStage=db.queryForObject("SELECT sub_stage_key FROM external_resource_version WHERE id=?",String.class,version);
                     if (subStage==null || subStage.isBlank()) throw bad("MISSING_SUB_STAGE","新 Skill 缺少二级研发分类，请推送 subStageKey 后重试");
