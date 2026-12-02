@@ -61,6 +61,22 @@ public final class AgentAnswerPresentation {
         return text;
     }
 
+    public static String withCatalogLinks(String text,Map<String,String> catalogs) {
+        var missing=new java.util.LinkedHashMap<String,String>();
+        for(var entry:catalogs.entrySet()){
+            String url=entry.getKey();
+            var destination=Pattern.compile("\\]\\((?:https?://[^\\s/()]+)?"+Pattern.quote(url)
+                    +"(?:&(?:catalogPage|page)=(\\d{1,5}))?[^\\s)]*(?=\\))");
+            text=destination.matcher(text).replaceAll(match->Matcher.quoteReplacement("]("+url
+                    +(match.group(1)==null?"":"&catalogPage="+match.group(1))));
+            if(!text.contains("]("+url+")"))missing.put(url,entry.getValue());
+        }
+        if(missing.isEmpty())return text;
+        var answer=new StringBuilder(text).append("\n\n**分页目录**");
+        missing.forEach((url,title)->answer.append("\n- [").append(title).append("](").append(url).append(')'));
+        return answer.toString();
+    }
+
     public static Map<String,Object> recommendationItem(Map<String,Object> input) {
         var item=new java.util.LinkedHashMap<>(input);
         for(String field:java.util.List.of("reason","description","displayName")){

@@ -48,9 +48,122 @@ public class RetrievalPlanStore {
     }
 
     public Map<String,Object> save(String runKey,RetrievalPlanner.Plan plan) {
+        return save(runKey,plan,null);
+    }
+
+    public Map<String,Object> save(String runKey,RetrievalPlanner.Plan plan,String route) {
         var result=payload(plan);
+        if(route!=null)result.put("route",route);
         insert(runKey,result,2);
         return result;
+    }
+
+    public Map<String,Object> saveDirect(String runKey) {
+        var contract=new LinkedHashMap<String,Object>();
+        contract.put("schemaVersion",4);
+        contract.put("route","DSH_DIRECT");
+        contract.put("status","READY");
+        contract.put("intents",List.of());
+        contract.put("constraints",List.of());
+        contract.put("policyKeys",List.of());
+        contract.put("recommendSkills",false);
+        contract.put("allowedArtifacts",List.of("ANSWER","SKILL","SOURCE_LINK"));
+        contract.put("allowedCapabilities",List.of("user.context.read","retrieval.plan.read","role.resolve",
+                "knowledge.catalog.list","knowledge.search","wiki.search","wiki.read","skill.search","skill.detail",
+                "skill.file.read","feishu.search","feishu.read","recommendation.submit"));
+        contract.put("modelAdvice",Map.of("status","SKIPPED"));
+        contract.put("catalogViews",Map.of());
+        insert(runKey,contract,4);
+        return contract;
+    }
+
+    public boolean isDirect(String runKey) {
+        if(runKey==null)return false;
+        return Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM agent_run_intent_plan WHERE run_key=? AND schema_version=4)",
+                Boolean.class,runKey));
+    }
+
+    public record CatalogView(String kind,Long roleId,String category,String keyword,int size,Long initialTotal) {}
+
+    public static String catalogUrl(String runKey,String catalogId) {
+        return "/agent?catalogRun="+runKey+"&catalogId="+catalogId;
+    }
+
+    public String saveCatalogView(String runKey,CatalogView view) {
+        String id="c"+java.util.UUID.randomUUID().toString().replace("-","");
+        db.update("""
+                UPDATE agent_run_intent_plan SET retrieval_plan_json=JSON_SET(
+                    retrieval_plan_json, CONCAT('$.catalogViews.',?),CAST(? AS JSON))
+                WHERE run_key=? AND schema_version=4
+                """,id,encode(view),runKey);
+        return id;
+    }
+
+    public Map<String,CatalogView> catalogViews(String runKey) {
+        return db.query("""
+                SELECT JSON_EXTRACT(retrieval_plan_json,'$.catalogViews') FROM agent_run_intent_plan
+                WHERE run_key=? AND schema_version=4
+                """,(rs,row)->{
+            var raw=rs.getString(1);
+            if(raw==null)return Map.<String,CatalogView>of();
+            var result=new LinkedHashMap<String,CatalogView>();
+            decodeMap(raw).forEach((id,view)->result.put(id,json.convertValue(view,CatalogView.class)));
+            return result;
+        },runKey).stream().findFirst().orElse(Map.of());
+    }
+
+    public void recordDirect(String run,String group,String kind,String object,String version,String audience,
+                             Map<String,Object> metadata) {
+        try{
+            db.update("""
+                    INSERT INTO agent_run_retrieval_evidence(run_key,task_id,evidence_kind,object_key,version_key,audience,metadata_json)
+                    VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE metadata_json=VALUES(metadata_json)
+                    """,run,group,"DIRECT_"+kind,object,version,audience,encode(metadata));
+        }catch(org.springframework.dao.DataAccessException error){
+            org.slf4j.LoggerFactory.getLogger(RetrievalPlanStore.class)
+                    .warn("Could not record direct retrieval evidence for run {} ({})",run,kind);
+        }
+    }
+
+    public void recordDirectCatalog(String runKey,String id,String kind,StructuredCatalogService.Page page) {
+        int ordinal=page.page()*page.pageSize();
+        for(var item:page.items()){
+            var reference=new LinkedHashMap<>(item);
+            reference.put("ordinal",++ordinal);
+            recordDirect(runKey,id,kind,String.valueOf(item.get("id")),
+                    String.valueOf(item.getOrDefault("versionId","")),String.valueOf(item.getOrDefault("audience","")),reference);
+        }
+    }
+
+    public List<Map<String,Object>> directReferences(String runKey) {
+        return db.query("""
+                SELECT e.evidence_kind,e.object_key,e.version_key,e.audience,e.metadata_json
+                FROM agent_run cur JOIN agent_run prev ON prev.session_id=cur.session_id
+                  AND prev.run_no BETWEEN cur.run_no-2 AND cur.run_no-1
+                JOIN agent_run_retrieval_evidence e ON e.run_key=prev.run_key
+                WHERE cur.run_key=? AND prev.status='SUCCEEDED'
+                  AND ((e.evidence_kind LIKE 'DIRECT!_%' ESCAPE '!' AND e.evidence_kind<>'DIRECT_FEISHU_OFFER') OR
+                       (e.evidence_kind IN ('ASDM-TOOL','DOCUMENT','SKILL')
+                        AND JSON_EXTRACT(e.metadata_json,'$.presentedOrdinal') IS NOT NULL))
+                ORDER BY prev.run_no DESC,e.id LIMIT 30
+                """,(rs,row)->{
+            var item=new LinkedHashMap<>(decodeMap(rs.getString(5)));
+            item.putIfAbsent("kind",rs.getString(1).replaceFirst("^DIRECT_",""));
+            if(item.containsKey("presentedOrdinal"))item.putIfAbsent("ordinal",item.get("presentedOrdinal"));
+            item.putIfAbsent("objectKey",rs.getString(2));
+            item.putIfAbsent("versionKey",rs.getString(3));
+            item.putIfAbsent("audience",rs.getString(4));
+            return item;
+        },runKey);
+    }
+
+    public List<Map<String,Object>> directSources(String runKey) {
+        return db.query("""
+                SELECT metadata_json FROM agent_run_retrieval_evidence WHERE run_key=?
+                  AND evidence_kind IN ('DIRECT_WIKI_READ','DIRECT_SKILL_READ','DIRECT_FEISHU_READ')
+                ORDER BY id LIMIT 40
+                """,(rs,row)->decodeMap(rs.getString(1)),runKey);
     }
 
     void insert(String runKey,Map<String,Object> result,int schema) {
@@ -335,7 +448,7 @@ public class RetrievalPlanStore {
         Map<Long,Long> result=new LinkedHashMap<>();
         db.query("""
                 SELECT object_key,version_key FROM agent_run_retrieval_evidence
-                WHERE run_key=? AND task_id=? AND evidence_kind='SKILL' ORDER BY id
+                WHERE run_key=? AND task_id=? AND evidence_kind IN ('SKILL','DIRECT_SKILL') ORDER BY id
                 """,rs->{result.putIfAbsent(Long.valueOf(rs.getString(1)),Long.valueOf(rs.getString(2)));},runKey,taskId);
         return result;
     }

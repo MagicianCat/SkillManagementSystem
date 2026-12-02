@@ -18,14 +18,20 @@ import com.company.skillplatform.audit.application.AuditService;import com.compa
  @PreAuthorize("hasAuthority('skill:browse')")
  @Transactional(readOnly=true)
  public Page<AssistantSkill> searchAssistantSkills(String keyword,String platform,String os,String stage,boolean exact,Pageable page){
+  return searchAssistantSkills(keyword,platform,os,stage,exact,false,page);
+ }
+
+ @Transactional(readOnly=true)
+ public Page<AssistantSkill> searchAssistantSkills(String keyword,String platform,String os,String stage,boolean exact,boolean platformOnly,Pageable page){
   String term=keyword==null?"":keyword.strip().toLowerCase(Locale.ROOT);
   if(term.length()>200||exact&&term.isEmpty())throw new IllegalArgumentException("Invalid Skill keyword");
   Long user=currentUserId();
   var stages=parseDevelopmentStages(stage);
-  boolean publicOnly=hasPlatformPublicAuthority();
+  boolean publicOnly=platformOnly||hasPlatformPublicAuthority();
   Specification<SkillEntity> spec=(root,q,cb)->{
    var filters=new ArrayList<jakarta.persistence.criteria.Predicate>();
    addVisibility(filters,root,q,cb,user);
+   if(publicOnly)filters.add(cb.equal(root.get("scopeType"),"PLATFORM"));
    filters.add(cb.equal(root.get("status"),SkillStatus.ACTIVE));
    var membership=q.subquery(Long.class);
    var member=membership.from(com.company.skillplatform.user.infrastructure.entity.OrgTeamMemberEntity.class);
@@ -69,7 +75,8 @@ import com.company.skillplatform.audit.application.AuditService;import com.compa
    }else if(!Long.class.equals(q.getResultType()))q.orderBy(cb.asc(root.get("skillKey")));
    return cb.and(filters.toArray(jakarta.persistence.criteria.Predicate[]::new));
   };
-  return skills.findAll(spec,page).map(value->new AssistantSkill(view(value),assistantVersion(value).getId()));
+  return skills.findAll(spec,page).map(value->new AssistantSkill(view(value),
+          (publicOnly?value.getLatestPlatformApprovedVersion():assistantVersion(value)).getId()));
  }
 
  @Transactional(readOnly=true)

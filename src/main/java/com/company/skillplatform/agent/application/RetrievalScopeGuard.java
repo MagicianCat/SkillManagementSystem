@@ -17,6 +17,7 @@ public class RetrievalScopeGuard {
     public RetrievalScopeGuard(RetrievalPlanStore plans){this.plans=plans;}
 
     public void authorize(AgentRun run,String capability) {
+        if(plans.isDirect(run.runRef()))return;
         var hints=discovery==null?java.util.Map.of():discovery.scopeHints(run.runRef());
         if(Boolean.TRUE.equals(hints.get("enabled"))){
             if("PLATFORM_ONLY".equals(hints.get("sourcePolicy"))&&capability.startsWith("feishu."))throw conflict(capability);

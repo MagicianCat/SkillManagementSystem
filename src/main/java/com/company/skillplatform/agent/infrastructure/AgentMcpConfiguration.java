@@ -44,6 +44,7 @@ import org.springframework.web.client.RestClient;
 
 @Configuration
 public class AgentMcpConfiguration {
+    private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(AgentMcpConfiguration.class);
     private static final int MAX_BYTES = 64 * 1024;
     private final ObjectMapper objectMapper;
     private final SkillService skills;
@@ -97,14 +98,22 @@ public class AgentMcpConfiguration {
 
     @Bean
     public ServletRegistrationBean<HttpServletStreamableServerTransportProvider> agentMcpServlet() {
+        return agentMcpServlet("/internal/mcp",false);
+    }
+
+    @Bean
+    public ServletRegistrationBean<HttpServletStreamableServerTransportProvider> directAgentMcpServlet() {
+        return agentMcpServlet("/internal/mcp/direct",true);
+    }
+
+    private ServletRegistrationBean<HttpServletStreamableServerTransportProvider> agentMcpServlet(String endpoint,boolean direct) {
         var mapper = new JacksonMcpJsonMapper(objectMapper);
         var transport = HttpServletStreamableServerTransportProvider.builder()
-                .jsonMapper(mapper).mcpEndpoint("/internal/mcp")
+                .jsonMapper(mapper).mcpEndpoint(endpoint)
                 .contextExtractor(req -> io.modelcontextprotocol.common.McpTransportContext.create(Map.of("request", req)))
                 .maxRequestSize(256 * 1024).build();
-        McpSyncServer server = McpServer.sync(transport).serverInfo("skill-platform", "1.0")
-                .instructions("Use the current run's retrieval policy. On schema 3, read get_retrieval_plan; resolve external roles, use the resolutionId to confirm tasks with propose_retrieval_tasks, then retrieve using the returned taskId. On legacy plans preserve the confirmed scope. Cite readable titles and actual links. Never invent links or widen an authorized scope.")
-                .tools(tool("get_current_user_context", "Get the current user's visible teams before recommending skills.",
+        String instructions=direct?"Query authorized resources directly and use the returned versions and links.":"Use the current run's retrieval policy. On schema 3, read get_retrieval_plan; resolve external roles, use the resolutionId to confirm tasks with propose_retrieval_tasks, then retrieve using the returned taskId. On legacy plans preserve the confirmed scope. Cite readable titles and actual links. Never invent links or widen an authorized scope.";
+        var tools=List.of(tool("get_current_user_context", "Get the current user's visible teams before recommending skills.",
                         schema("object", List.of()), this::currentUserContext),
                         tool("search_skills", "Search published skills by development stage, platform and OS.",
                         schema("object", List.of()), this::search),
@@ -116,15 +125,20 @@ public class AgentMcpConfiguration {
                                 wikiReadSchema(), this::wikiDocument),
                         tool("list_wiki_children", "List direct child Wiki documents of a visible parent. Call again with a returned child documentId to drill down one level. Results include sourceUrl and downloadUrl.",
                                 schema("object", List.of("documentId")), this::wikiChildren),
-                        tool("get_retrieval_plan", "Read the frozen retrieval scope for the current run.",
+                        tool("get_retrieval_plan", "Read runtime information and trusted prior resource references.",
                                 schema("object",List.of()),this::getRetrievalPlan),
                         tool("refine_retrieval_task","Narrow a document task category using an exact quote from the current user message. Never changes role or capabilities.",
                                 new McpSchema.JsonSchema("object",Map.of("taskId",Map.of("type","string"),
                                         "category",Map.of("type","string"),"revision",Map.of("type","integer","minimum",1),
                                         "evidence",Map.of("type","string","maxLength",100)),
                                         List.of("taskId","category","revision","evidence"),false,Map.of(),Map.of()),this::refineRetrievalTask),
-                        tool("list_knowledge_catalog", "List all authorized results in the frozen task scope with stable pagination.",
-                                new McpSchema.JsonSchema("object",Map.of("taskId",Map.of("type","string"),"page",Map.of("type","integer","minimum",0),
+                        tool("list_knowledge_catalog", "List visible DOCUMENT, SKILL or ASDM-TOOL resources with stable pagination. In direct mode roleId is optional.",
+                                new McpSchema.JsonSchema("object",Map.of("taskId",Map.of("type","string"),
+                                        "resourceKind",Map.of("type","string","enum",List.of("DOCUMENT","SKILL","ASDM-TOOL")),
+                                        "roleId",Map.of("type","integer","minimum",1),
+                                        "includeCommands",Map.of("type","boolean","description","Include available command mappings for ASDM packages"),
+                                        "category",Map.of("type","string"),
+                                        "page",Map.of("type","integer","minimum",0),
                                         "pageSize",Map.of("type","integer","minimum",1,"maximum",50),"keyword",Map.of("type","string","maxLength",200)),
                                         List.of(),false,Map.of(),Map.of()),this::listKnowledgeCatalog),
                         tool("propose_retrieval_tasks","Confirm discovery tasks before retrieval. Supply revision and tasks with taskId, roleId, resolutionId, resourceKind, category, strategy and verbatim roleEvidence, actionEvidence, categoryEvidence; stage for RECOMMEND.",
@@ -156,9 +170,52 @@ public class AgentMcpConfiguration {
                         tool("get_skill_file_content", "Get a safe, bounded segment of a published text file.",
                                 schema("object", List.of("skillKey", "path")), this::file),
                         tool("submit_skill_recommendation", "Submit the final structured skill recommendation.",
-                                recommendationSchema(), this::submit))
-                .build();
-        return new ServletRegistrationBean<>(transport, "/internal/mcp/*");
+                                recommendationSchema(), this::submit));
+        if(direct){
+            var enabled=Set.of("get_current_user_context","get_retrieval_plan","resolve_external_roles","list_knowledge_catalog",
+                    "search_knowledge","search_wiki_documents","get_wiki_document","list_wiki_children","search_skills",
+                    "get_skill_detail","get_skill_file_content","search_feishu_documents","get_feishu_document","submit_skill_recommendation");
+            tools=tools.stream().filter(tool->enabled.contains(tool.tool().name())).map(this::directTool).toList();
+        }
+        McpServer.sync(transport).serverInfo("skill-platform", "1.0").instructions(instructions)
+                .tools(tools.toArray(io.modelcontextprotocol.server.McpServerFeatures.SyncToolSpecification[]::new)).build();
+        var registration=new ServletRegistrationBean<>(transport,endpoint+"/*");
+        registration.setName(direct?"directAgentMcp":"agentMcp");
+        return registration;
+    }
+
+    private io.modelcontextprotocol.server.McpServerFeatures.SyncToolSpecification directTool(
+            io.modelcontextprotocol.server.McpServerFeatures.SyncToolSpecification specification) {
+        return new io.modelcontextprotocol.server.McpServerFeatures.SyncToolSpecification(specification.tool(),(exchange,args)->{
+            var context=org.springframework.security.core.context.SecurityContextHolder.getContext();
+            try{
+                return specification.call().apply(exchange,args);
+            }catch(BusinessException error){
+                String status=switch(error.getStatus()){
+                    case NOT_FOUND,FORBIDDEN -> "NOT_FOUND_OR_NOT_VISIBLE";
+                    case UNAUTHORIZED -> "REAUTH_REQUIRED";
+                    case CONFLICT -> "VERSION_CHANGED";
+                    case TOO_MANY_REQUESTS -> "BUDGET_EXHAUSTED";
+                    case SERVICE_UNAVAILABLE,BAD_GATEWAY,GATEWAY_TIMEOUT -> "UPSTREAM_UNAVAILABLE";
+                    default -> "INVALID_ARGUMENT";
+                };
+                return directFailure(status,error.getCode(),error.getMessage());
+            }catch(org.springframework.security.access.AccessDeniedException error){
+                return directFailure("NOT_FOUND_OR_NOT_VISIBLE","ACCESS_DENIED",error.getMessage());
+            }catch(IllegalArgumentException error){
+                return directFailure("INVALID_ARGUMENT","INVALID_ARGUMENT",error.getCause()==null?error.getMessage():"无法读取所选文件，请检查文件路径及发布版本。");
+            }catch(org.springframework.dao.DataAccessException error){
+                log.warn("event=agent.direct.tool_unavailable tool={} cause={}",specification.tool().name(),error.getClass().getSimpleName());
+                return directFailure("UPSTREAM_UNAVAILABLE","TOOL_UNAVAILABLE","资料服务暂不可用，请稍后重试。");
+            }finally{
+                org.springframework.security.core.context.SecurityContextHolder.setContext(context);
+            }
+        });
+    }
+
+    private McpSchema.CallToolResult directFailure(String status,String code,String message){
+        var result=Map.of("status",status,"code",code,"message",Objects.toString(message,status));
+        return new McpSchema.CallToolResult(List.of(new McpSchema.TextContent(write(result))),true,result,Map.of());
     }
 
     private io.modelcontextprotocol.server.McpServerFeatures.SyncToolSpecification tool(String name, String description,
@@ -190,6 +247,9 @@ public class AgentMcpConfiguration {
     private McpSchema.JsonSchema schema(String type, List<String> required) {
         Map<String,Object> props = new LinkedHashMap<>();
         props.put("taskId", Map.of("type", "string"));
+        props.put("exactKey", Map.of("type","string","description","Exact Skill key"));
+        props.put("category",Map.of("type","string"));
+        props.put("externalRoleIds",Map.of("type","array","items",Map.of("type","integer","minimum",1),"minItems",1,"maxItems",10,"uniqueItems",true));
         props.put("exactName", Map.of("type","boolean","description","Exact published Skill name or key lookup, without artifact filtering"));
         props.put("versionId", Map.of("type", "integer", "minimum", 1));
         props.put("developmentStage", Map.of("type", "string", "enum", Arrays.stream(DevelopmentStage.values()).map(Enum::name).toList()));
@@ -221,6 +281,7 @@ public class AgentMcpConfiguration {
     private McpSchema.JsonSchema wikiReadSchema() {
         Map<String,Object> props=new LinkedHashMap<>();
         props.put("taskId",Map.of("type","string"));
+        props.put("category",Map.of("type","string"));
         props.put("documentId",Map.of("type","integer","minimum",1));
         props.put("versionId",Map.of("type","integer","minimum",1));
         props.put("offset",Map.of("type","integer","minimum",0));
@@ -238,13 +299,15 @@ public class AgentMcpConfiguration {
         props.put("knowledgeCategory",Map.of("type","string","enum",List.of("SKILL_TOOL","PROJECT_CONTEXT","INTERNAL_KNOWLEDGE","FDE_WIKI","OTHER")));
         props.put("externalRoleIds", Map.of("type","array","items",Map.of("type","integer","minimum",1),"minItems",1,"maxItems",10,"uniqueItems",true));
         props.put("roleMode",Map.of("type","string","enum",List.of("STRICT","PREFER")));
-        props.put("categoryMode",Map.of("type","string","enum",List.of("PREFER","STRICT"),"default","PREFER"));
+        props.put("categoryMode",Map.of("type","string","enum",List.of("PREFER","STRICT")));
+        props.put("resourceType",Map.of("type","string","enum",List.of("DOCUMENT","ASDM-TOOL")));
         props.put("limit",Map.of("type","integer","minimum",1,"maximum",10,"default",5));
         return new McpSchema.JsonSchema("object",props,List.of("query"),false,Map.of(),Map.of());
     }
     private McpSchema.JsonSchema recommendationSchema() {
         Map<String,Object> itemProperties=new LinkedHashMap<>();
         itemProperties.put("skillKey",Map.of("type","string","minLength",1,"maxLength",64));
+        itemProperties.put("versionId",Map.of("type","integer","minimum",1));
         itemProperties.put("platform",Map.of("type","string","maxLength",32));
         itemProperties.put("osType",Map.of("type","string","maxLength",32));
         itemProperties.put("priority",Map.of("type","string","enum",List.of("REQUIRED","RECOMMENDED","OPTIONAL")));
@@ -275,9 +338,36 @@ public class AgentMcpConfiguration {
         props.put("limit", Map.of("type", "integer", "minimum", 1, "maximum", 100));
         return new McpSchema.JsonSchema("object", props, required, false, Map.of(), Map.of());
     }
+    private boolean direct(AgentRun run) {
+        return retrievalPlans!=null && retrievalPlans.isDirect(run.runRef());
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.company.skillplatform.knowledge.application.ExternalRoleDirectoryService roleDirectory;
+
     private McpSchema.CallToolResult search(io.modelcontextprotocol.server.McpSyncServerExchange ex, Map<String,Object> args) {
         var agent = run(ex, "skill.search"); String stage = str(args, "developmentStage"); String platform = normalizePlatform(str(args,"platform")), osType = normalizeOs(str(args,"osType")); int page = integer(args, "page", 0), size = Math.min(integer(args, "pageSize", 20), 20);
         var task=retrievalGuard==null?null:retrievalGuard.task(agent,"skill.search",str(args,"taskId"));
+        if(direct(agent)) {
+            String exactKey=str(args,"exactKey");
+            platform=platform==null?agent.platform():platform;
+            osType=osType==null?agent.osType():osType;
+            final String targetPlatform=platform,targetOs=osType;
+            if(exactKey!=null) {
+                long version=skills.currentAssistantVersion(exactKey);
+                var view=skills.get(exactKey);
+                boolean matches=(stage==null||stage.equals(String.valueOf(view.developmentStage())))
+                        &&hasArtifact(version,platform,osType);
+                var items=matches&&page==0?List.of(Map.of("skillKey",view.skillKey(),"displayName",view.displayName(),
+                        "versionId",version,"detailPath",detailPath(view.skillKey(),platform,osType))):List.of();
+                return ok(Map.of("items",items,"total",matches?1:0,"page",page,"pageSize",size));
+            }
+            var result=skills.searchAssistantSkills(str(args,"keyword"),platform,osType,stage,false,PageRequest.of(page,size));
+            return ok(Map.of("items",result.stream().map(entry->Map.of("skill",entry.skill(),
+                    "skillKey",entry.skill().skillKey(),"versionId",entry.versionId(),
+                    "detailPath",detailPath(entry.skill().skillKey(),targetPlatform,targetOs))).toList(),
+                    "total",result.getTotalElements(),"page",page,"pageSize",size,"hasMore",result.hasNext()));
+        }
         if(discovery.nonRole(agent.runRef())&&(task==null||task.roleId()==0)){
             return searchNonRoleSkills(agent,task,args,page,size);
         }
@@ -356,6 +446,7 @@ public class AgentMcpConfiguration {
     private McpSchema.CallToolResult getRetrievalPlan(io.modelcontextprotocol.server.McpSyncServerExchange ex,Map<String,Object> args) {
         var agent=run(ex,"retrieval.plan.read");
         var trusted=intentPlans.load(agent.runRef());
+        if(direct(agent))return ok(Map.of("route","DSH_DIRECT","trustedReferences",retrievalPlans.directReferences(agent.runRef())));
         if(trusted!=null&&Integer.valueOf(3).equals(trusted.get("schemaVersion"))){
             var view=new LinkedHashMap<>(trusted);
             view.remove("proposalIdentity");
@@ -379,6 +470,26 @@ public class AgentMcpConfiguration {
 
     private McpSchema.CallToolResult listKnowledgeCatalog(io.modelcontextprotocol.server.McpSyncServerExchange ex,Map<String,Object> args) {
         var agent=run(ex,"knowledge.catalog.list");
+        if(direct(agent)){
+            String kind=required(args,"resourceKind"),category=str(args,"category"),keyword=str(args,"keyword");
+            Long roleId=optionalLong(args,"roleId");
+            if(roleId!=null)validateDirectRoles(agent,List.of(roleId));
+            int number=integer(args,"page",0),size=integer(args,"pageSize",30);
+            var page=structuredCatalog.listDirect(agent.userId(),agent.knowledgeScope(),roleId,kind,category,number,size,keyword);
+            var view=new com.company.skillplatform.agent.application.RetrievalPlanStore.CatalogView(
+                    kind,roleId,category,keyword,page.pageSize(),page.total());
+            String id=retrievalPlans.saveCatalogView(agent.runRef(),view);
+            retrievalPlans.recordDirectCatalog(agent.runRef(),id,view.kind(),page);
+            var response=new LinkedHashMap<String,Object>(Map.of("items",page.items(),"total",page.total(),"page",number,"pageSize",page.pageSize(),
+                    "hasMore",(long)(number+1)*page.pageSize()<page.total(),"catalogId",id,
+                    "catalogUrl",com.company.skillplatform.agent.application.RetrievalPlanStore.catalogUrl(agent.runRef(),id)));
+            response.put("status",page.total()==0?"EMPTY":"OK");
+            if("ASDM-TOOL".equals(view.kind())&&Boolean.TRUE.equals(args.get("includeCommands")))
+                response.put("commandMappings",structuredCatalog.asdmCommands(page));
+            log.info("event=agent.direct.catalog runKey={} kind={} roleId={} page={} total={}",
+                    agent.runRef(),view.kind(),view.roleId(),number,page.total());
+            return ok(response);
+        }
         var task=retrievalGuard.task(agent,"knowledge.catalog.list",str(args,"taskId"));
         if(task==null||task.objectId()!=null||task.strategy()!=null&&!"CATALOG".equals(task.strategy()))throw com.company.skillplatform.agent.application.RetrievalScopeGuard.denied();
         var page=structuredCatalog.list(agent.userId(),agent.knowledgeScope(),task.roleId(),task.resourceKind(),
@@ -407,6 +518,12 @@ public class AgentMcpConfiguration {
     private McpSchema.CallToolResult resolveExternalRoles(io.modelcontextprotocol.server.McpSyncServerExchange ex,Map<String,Object> args) {
         var agent=run(ex,"role.resolve","knowledge.search");
         requireRoleSearchScope(agent);
+        if(direct(agent)){
+            String mode=str(args,"matchMode");
+            if(mode!=null&&!Set.of("EXACT_ONLY","EXACT_OR_FUZZY").contains(mode))throw new IllegalArgumentException("Invalid matchMode");
+            return ok(roleDirectory.match(agent.userId(),agent.knowledgeScope(),str(args,"sourceSystem"),
+                    required(args,"name"),integer(args,"limit",10),"EXACT_ONLY".equals(mode)));
+        }
         if(!discovery.discovering(agent.runRef()))return ok(externalRoles.lookup(agent.userId(),agent.knowledgeScope(),required(args,"name"),str(args,"sourceSystem"),integer(args,"limit",10)));
         return ok(discovery.search(agent,required(args,"name"),str(args,"sourceSystem"),str(args,"matchMode"),integer(args,"limit",10)));
 
@@ -452,8 +569,18 @@ public class AgentMcpConfiguration {
                 throw new org.springframework.security.access.AccessDeniedException("RETRIEVAL_SCOPE_CONFLICT");
             category=task.category();categoryMode=enforcedMode;
         }
+        boolean direct=direct(agent);
+        String resourceType=task!=null&&task.roleId()>0?task.resourceKind():null;
+        if(direct){
+            if(ids!=null)validateDirectRoles(agent,ids);
+            if(ids!=null&&roleMode==null)roleMode="STRICT";
+            if(category!=null&&categoryMode==null)categoryMode="STRICT";
+            resourceType=str(args,"resourceType");
+            if(resourceType!=null&&!Set.of("DOCUMENT","ASDM-TOOL").contains(resourceType))
+                throw new IllegalArgumentException("resourceType must be DOCUMENT or ASDM-TOOL");
+        }
         com.company.skillplatform.knowledge.application.KnowledgeSearchResult result;
-        try { result=knowledge.search(agent.userId(),agent.knowledgeScope(),query,stage,category,categoryMode,integer(args,"limit",5),ids,roleMode,task!=null&&task.roleId()>0?task.resourceKind():null);
+        try { result=knowledge.search(agent.userId(),agent.knowledgeScope(),query,stage,category,categoryMode,integer(args,"limit",5),ids,roleMode,resourceType);
         } catch(com.company.skillplatform.common.application.BusinessException failure) {
             if(task==null||task.roleId()==0||!"ROLE_SEARCH_NOT_READY".equals(failure.getCode()))throw failure;
             return scopedSearchFallback(agent,task,"ROLE_INDEX_PENDING");
@@ -466,13 +593,28 @@ public class AgentMcpConfiguration {
                 wikiRoles.resolve(((Number)document.get("documentId")).longValue()).resourceType()));
         for(Map<String,Object> document:documents) {
             long id=((Number)document.get("documentId")).longValue();
-            String asdmLink=asdmDownloadLink(wiki.get(id,agent.userId(),"PLATFORM".equals(document.get("teamScope"))).markdownContent());
-            if(asdmLink!=null) document.put("asdmToolDownloadUrl",asdmLink);
-            document.putAll(wikiLinks(id,"PLATFORM".equals(document.get("teamScope"))));if(task==null)addWikiDirectory(document,id,agent.userId(),"PLATFORM".equals(document.get("teamScope")),3,20,"STRICT".equals(result.roleMode())?ids:null);
+            boolean platform="PLATFORM".equals(document.get("teamScope"));
+            if(!direct||"ASDM-TOOL".equals(resourceType)){
+                String asdmLink=asdmDownloadLink(wiki.get(id,agent.userId(),platform).markdownContent());
+                if(asdmLink!=null) document.put("asdmToolDownloadUrl",asdmLink);
+            }
+            if(direct){
+                Long version=jdbc.queryForObject(platform
+                        ?"SELECT approved_revision_id FROM wiki_platform_snapshot WHERE document_id=?"
+                        :"SELECT current_revision_id FROM wiki_document WHERE id=?",Long.class,id);
+                document.put("versionId",version);
+                document.put("audience",platform?"PLATFORM":"TEAM");
+            }
+            document.putAll(wikiLinks(id,platform));if(task==null&&!direct)addWikiDirectory(document,id,agent.userId(),"PLATFORM".equals(document.get("teamScope")),3,20,"STRICT".equals(result.roleMode())?ids:null);
         }
         if(task!=null&&task.roleId()==0&&discovery.nonRole(agent.runRef())&&!result.retrieverUnavailable())
             retrievalPlans.recordNonRole(agent.runRef(),task.taskId(),
                     documents.isEmpty()?"NON_ROLE_EMPTY_SEARCH":"NON_ROLE_SEARCH","knowledge","","",Map.of());
+        if(direct){
+            response.put("status",result.retrieverUnavailable()?"UPSTREAM_UNAVAILABLE":documents.isEmpty()?"EMPTY":"OK");
+            log.info("event=agent.direct.knowledge runKey={} roles={} roleMode={} category={} categoryMode={} resourceType={} results={}",
+                    agent.runRef(),ids,roleMode,category,categoryMode,resourceType,documents.size());
+        }
         response.put("results",documents);return ok(response);
     }
     private McpSchema.CallToolResult scopedSearchFallback(AgentRun agent,
@@ -491,7 +633,8 @@ public class AgentMcpConfiguration {
         requireScopedSkill(task,view.id(),view.developmentStage());
         Long selectedVersion=scopedVersion(task,optionalLong(args,"versionId"));
         boolean nonRole=task!=null&&task.roleId()==0&&discovery.nonRole(agent.runRef());
-        if(nonRole)selectedVersion=currentNonRoleSkillVersion(key,selectedVersion);
+        boolean direct=direct(agent);
+        if(nonRole||direct)selectedVersion=currentNonRoleSkillVersion(key,selectedVersion);
         String content = readText(key, "skill.md", integer(args,"offset",0), bounded(args),selectedVersion);
         boolean substantive=nonRole&&recordNonRoleSkillRead(agent,task,key,view.id(),view.displayName(),selectedVersion,content);
         if(task!=null&&task.roleId()>0&&task.objectId()!=null&&task.versionId()!=null)
@@ -501,7 +644,11 @@ public class AgentMcpConfiguration {
         var result=new LinkedHashMap<String,Object>(Map.of("skill",view,"target",target(platform,osType),
                 "detailPath",detailPath(key,platform,osType),"file","skill.md","content",content,"offset",integer(args,"offset",0),
                 "hasMore",content.length()>=bounded(args),"wikiDocuments",docs));
-        if(nonRole)result.put("bodyEvidence",substantive?"SUBSTANTIVE":"INSUFFICIENT");
+        if(direct){
+            result.put("versionId",selectedVersion);
+            substantive=recordNonRoleSkillRead(agent,null,key,view.id(),view.displayName(),selectedVersion,content);
+        }
+        if(nonRole||direct)result.put("bodyEvidence",substantive?"SUBSTANTIVE":"INSUFFICIENT");
         return ok(result);
     }
     private McpSchema.CallToolResult skillConfirmationRequired(){
@@ -523,6 +670,11 @@ public class AgentMcpConfiguration {
         var detail=detailPath(key,agent.platform(),agent.osType());
         String body=content.replaceFirst("(?s)^---\\s*.*?\\n---\\s*","").replaceAll("(?m)^#+.*$","").strip();
         boolean substantive=body.length()>=40&&!body.matches("(?s).*(?:正文内容待补充|正文待补充).*");
+        if(task==null){
+            retrievalPlans.recordDirect(agent.runRef(),"direct","SKILL_READ",String.valueOf(skillId),
+                    String.valueOf(selectedVersion),"",Map.of("title",title,"skillKey",key,"sourceUrl",detail));
+            return substantive;
+        }
         retrievalPlans.recordNonRole(agent.runRef(),task.taskId(),"NON_ROLE_SKILL_READ",
                 String.valueOf(skillId),String.valueOf(selectedVersion),"",Map.of("title",title,
                 "skillKey",key,"sourceUrl",detail));
@@ -541,6 +693,21 @@ public class AgentMcpConfiguration {
             if(task.objectId()!=null||!"DOCUMENT".equals(task.resourceKind())||args.get("teamId")!=null||args.get("skillKey")!=null)
                 throw new org.springframework.security.access.AccessDeniedException("RETRIEVAL_SCOPE_CONFLICT");
             return scopedCatalog(agent,task,args,null);
+        }
+        if(direct(agent)){
+            if(args.containsKey("externalRoleIds")||args.containsKey("roleId"))
+                throw new IllegalArgumentException("Use list_knowledge_catalog or search_knowledge for role filters");
+            String audience=directWikiAudience(agent,args);
+            Long teamId=optionalLong(args,"teamId");
+            if("TEAM".equals(audience)&&(teamId==null||wiki.visibleTeams(agent.userId()).stream().noneMatch(team->team.id().equals(teamId))))
+                throw new org.springframework.security.access.AccessDeniedException("Team Wiki is not visible");
+            var result=wiki.search(agent.userId(),teamId,str(args,"skillKey"),str(args,"keyword"),
+                    str(args,"category"),audience,PageRequest.of(integer(args,"page",0),Math.min(integer(args,"pageSize",20),50)));
+            return ok(Map.of("items",result.items().stream().map(document->{
+                var item=new LinkedHashMap<>(linkedWiki(document));
+                if("PLATFORM".equals(audience))item.putAll(wikiLinks(document.id(),true));
+                return item;
+            }).toList(),"page",result.page(),"size",result.size(),"totalElements",result.totalElements(),"totalPages",result.totalPages()));
         }
         requireUserKnowledge(agent); var result = wiki.search(agent.userId(), optionalLong(args,"teamId"), str(args,"skillKey"), str(args,"keyword"), PageRequest.of(integer(args,"page",0), Math.min(integer(args,"pageSize",20),20)));
         if(task!=null&&task.roleId()==0&&discovery.nonRole(agent.runRef()))
@@ -568,7 +735,9 @@ public class AgentMcpConfiguration {
             if(ids!=null&&!ids.equals(List.of(task.roleId())))throw new org.springframework.security.access.AccessDeniedException("RETRIEVAL_SCOPE_CONFLICT");
             ids=List.of(task.roleId());
         }
-        if(task==null)requireUserKnowledge(agent);
+        boolean direct=direct(agent);
+        if(direct)directWikiAudience(agent,args);
+        else if(task==null)requireUserKnowledge(agent);
         if(task!=null&&task.objectId()!=null&&
                 (task.objectId()!=id||str(args,"audience")!=null&&!Objects.equals(task.audience(),str(args,"audience"))))
             throw com.company.skillplatform.agent.application.RetrievalScopeGuard.denied();
@@ -587,6 +756,21 @@ public class AgentMcpConfiguration {
                     """,Boolean.class,requestedVersion,id,document.revisionNo())))
                 throw new com.company.skillplatform.common.application.BusinessException("RETRIEVAL_VERSION_CHANGED",
                         "Wiki 发布版本已变化，请刷新目录后重试",org.springframework.http.HttpStatus.CONFLICT);
+        }
+        if(direct){
+            requireDirectWikiFilters(agent,args,document,ids);
+            if("TEAM".equals(str(args,"audience")))requireTeamWiki(agent,document);
+            Long version=jdbc.queryForObject("SELECT id FROM wiki_document_revision WHERE document_id=? AND revision_no=?",
+                    Long.class,id,document.revisionNo());
+            boolean published=platformAudience||Boolean.TRUE.equals(jdbc.queryForObject(
+                    "SELECT EXISTS(SELECT 1 FROM wiki_platform_snapshot WHERE document_id=? AND approved_revision_id=?)",
+                    Boolean.class,id,version));
+            response.put("versionId",version);
+            response.put("audience",published?"PLATFORM":"TEAM");
+            platformAudience=published;
+            if(!content.isBlank())retrievalPlans.recordDirect(agent.runRef(),"direct","WIKI_READ",String.valueOf(id),
+                    String.valueOf(version),published?"PLATFORM":"TEAM",
+                    Map.of("title",document.title(),"sourceUrl",wikiLinks(id,published).get("sourceUrl")));
         }
         response.put("parentId", document.parentId());
         String asdmLink = asdmDownloadLink(text);
@@ -617,6 +801,29 @@ public class AgentMcpConfiguration {
     private McpSchema.CallToolResult wikiChildren(io.modelcontextprotocol.server.McpSyncServerExchange ex, Map<String,Object> args) {
         var agent = run(ex, "wiki.read");
         long id = longRequired(args, "documentId");
+        if(direct(agent)){
+            String audience=directWikiAudience(agent,args);
+            boolean platform="PLATFORM".equals(audience);
+            var parent=wiki.get(id,agent.userId(),platform);
+            if("TEAM".equals(audience))requireTeamWiki(agent,parent);
+            Long version=optionalLong(args,"versionId");
+            if(version!=null&&!Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM wiki_document_revision WHERE id=? AND document_id=? AND revision_no=?)
+                    """,Boolean.class,version,id,parent.revisionNo())))
+                throw new BusinessException("RETRIEVAL_VERSION_CHANGED","Wiki 版本已变化",org.springframework.http.HttpStatus.CONFLICT);
+            var ids=roleIds(args);
+            if(ids!=null)validateDirectRoles(agent,ids);
+            var directory=wiki.visibleDescendants(id,agent.userId(),platform,1,50);
+            var items=new ArrayList<Map<String,Object>>();
+            for(var child:directory.items()){
+                var document=wiki.get(child.documentId(),agent.userId(),platform);
+                if("TEAM".equals(audience)&&!isTeamWiki(agent,document)||!matchesDirectWikiFilters(args,document,ids))continue;
+                var item=new LinkedHashMap<>(linkedWiki(document));
+                item.putAll(wikiLinks(document.id(),platform));
+                items.add(item);
+            }
+            return ok(Map.of("parentId",id,"items",items,"truncated",directory.truncated()));
+        }
         var task=retrievalGuard==null?null:retrievalGuard.task(agent,"wiki.read",str(args,"taskId"));
         if(task!=null){
             if(task.roleId()==0||task.objectId()!=null)throw com.company.skillplatform.agent.application.RetrievalScopeGuard.denied();
@@ -634,6 +841,44 @@ public class AgentMcpConfiguration {
             return item;
         }).toList()));
     }
+    private String directWikiAudience(AgentRun agent,Map<String,Object> args){
+        String audience=str(args,"audience");
+        if(audience!=null&&!Set.of("PLATFORM","TEAM").contains(audience))throw new IllegalArgumentException("Invalid Wiki audience");
+        if("PLATFORM_PUBLIC_ONLY".equals(agent.knowledgeScope())){
+            if("TEAM".equals(audience))throw new org.springframework.security.access.AccessDeniedException("Team Wiki is unavailable");
+            return "PLATFORM";
+        }
+        return audience;
+    }
+
+    private boolean isTeamWiki(AgentRun agent,WikiDocumentService.DocumentView doc){
+        return doc.teamId()!=null&&wiki.visibleTeams(agent.userId()).stream().anyMatch(team->team.id().equals(doc.teamId()));
+    }
+
+    private void requireTeamWiki(AgentRun agent,WikiDocumentService.DocumentView doc){
+        if(!isTeamWiki(agent,doc))throw new org.springframework.security.access.AccessDeniedException("Team Wiki is not visible");
+    }
+
+    private boolean matchesDirectWikiFilters(Map<String,Object> args,WikiDocumentService.DocumentView doc,List<Long> ids){
+        String category=str(args,"category");
+        if(category==null)category=str(args,"knowledgeCategory");
+        if(category!=null&&!category.equals(doc.knowledgeCategory()))return false;
+        return ids==null||wikiRoles.resolve(doc.id()).roles().stream().anyMatch(role->ids.contains(role.id()));
+    }
+
+    private void requireDirectWikiFilters(AgentRun agent,Map<String,Object> args,WikiDocumentService.DocumentView doc,List<Long> ids){
+        if(ids!=null)validateDirectRoles(agent,ids);
+        if(!matchesDirectWikiFilters(args,doc,ids))
+            throw new BusinessException("NOT_FOUND_OR_NOT_VISIBLE","Wiki does not match the requested filters",org.springframework.http.HttpStatus.NOT_FOUND);
+    }
+
+    private void validateDirectRoles(AgentRun agent,List<Long> ids){
+        KnowledgeSearchService.validateRoleOptions(ids,"STRICT");
+        var visible=roleDirectory.visibleNames(agent.userId(),agent.knowledgeScope(),null).stream()
+                .map(com.company.skillplatform.knowledge.application.ExternalRoleDirectoryService.Name::id).collect(java.util.stream.Collectors.toSet());
+        if(!visible.containsAll(ids))throw new BusinessException("NOT_FOUND_OR_NOT_VISIBLE","Role is not available",org.springframework.http.HttpStatus.NOT_FOUND);
+    }
+
     private McpSchema.CallToolResult scopedCatalog(AgentRun agent,
             com.company.skillplatform.agent.application.RetrievalPlanner.Task task,Map<String,Object> args,Long parentId) {
         String scope="PLATFORM".equals(str(args,"audience"))?"PLATFORM_PUBLIC_ONLY":agent.knowledgeScope();
@@ -654,13 +899,15 @@ public class AgentMcpConfiguration {
         int limit = Math.min(integer(args, "limit", 10), 10), offset = Math.min(integer(args, "offset", 0), 10_000);
         try {
             var result=withFeishuRetry(() -> feishu.search(agent.userId(),query,limit,offset));
-            if(task!=null&&task.roleId()==0&&discovery!=null&&discovery.nonRole(agent.runRef())){
+            boolean direct=direct(agent);
+            if(direct||task!=null&&task.roleId()==0&&discovery!=null&&discovery.nonRole(agent.runRef())){
                 for(var item:result.path("files")){
                     String id=item.path("docId").asText(), type=item.path("docType").asText();
                     if(id.isBlank()||type.isBlank()||!item.path("readable").asBoolean())continue;
                     var source=Map.<String,Object>of("title",item.path("title").asText(item.path("docs_title").asText("飞书文档")),
                             "sourceUrl",item.path("open_url").asText());
-                    retrievalPlans.recordNonRole(agent.runRef(),task.taskId(),"NON_ROLE_FEISHU_OFFER",id,type,"USER",source);
+                    if(direct)retrievalPlans.recordDirect(agent.runRef(),"direct","FEISHU_OFFER",id,type,"USER",source);
+                    else retrievalPlans.recordNonRole(agent.runRef(),task.taskId(),"NON_ROLE_FEISHU_OFFER",id,type,"USER",source);
                 }
             }
             return ok(Map.of("query",query,"offset",offset,"limit",limit,"result",result));
@@ -679,12 +926,22 @@ public class AgentMcpConfiguration {
         if (workflowId != null && !workflowContextAllows(workflowId, "FEISHU", null, docId, docType)) throw new BusinessException("WORKFLOW_CONTEXT_DENIED", "The Feishu document was not selected for this workflow run", org.springframework.http.HttpStatus.FORBIDDEN);
         if (agent.sessionKey() != null && !documentAgents.allowsFeishu(agent.sessionKey(), docId, docType))
             throw new BusinessException("DOCUMENT_AGENT_CONTEXT_DENIED", "The Feishu document was not selected for the active document job", org.springframework.http.HttpStatus.FORBIDDEN);
-        var budget = feishuGuard.beforeRead(agent.runRef(), docId);
+        int offset=integer(args,"offset",0), maxBytes=bounded(args);
+        String readKey=direct(agent)?docType+":"+docId+":"+offset+":"+maxBytes:docId;
+        var budget = feishuGuard.beforeRead(agent.runRef(), readKey);
         if (!budget.allowed()) return ok(Map.of("status", budget.code(), "docId", docId, "message", "该文档已读取过或检索预算已用尽，请基于已有资料直接回答。"));
         try {
-            int offset = integer(args, "offset", 0), maxBytes = bounded(args);
             var result = withFeishuRetry(() -> feishu.fetch(agent.userId(), docId, docType, offset, maxBytes));
-            feishuGuard.readSucceeded(agent.runRef(), docId);
+            feishuGuard.readSucceeded(agent.runRef(), readKey);
+            if(direct(agent)&&hasFeishuBody(result)){
+                var source=new LinkedHashMap<>(retrievalPlans.nonRoleMetadata(agent.runRef(),"direct","DIRECT_FEISHU_OFFER",docId,docType));
+                if("".equals(source.get("sourceUrl")))source.remove("sourceUrl");
+                if(!result.path("sourceUrl").asText().isBlank())source.putIfAbsent("sourceUrl",result.path("sourceUrl").asText());
+                source.putIfAbsent("title",result.path("title").asText("飞书文档"));
+                source.put("docId",docId);
+                source.put("docType",docType);
+                retrievalPlans.recordDirect(agent.runRef(),"direct","FEISHU_READ",docId,docType,"USER",source);
+            }
             if(task!=null&&task.roleId()==0&&discovery!=null&&discovery.nonRole(agent.runRef())&&hasFeishuBody(result)){
                 var source=new LinkedHashMap<>(retrievalPlans.nonRoleMetadata(agent.runRef(),task.taskId(),
                         "NON_ROLE_FEISHU_OFFER",docId,docType));
@@ -696,7 +953,7 @@ public class AgentMcpConfiguration {
             }
             return ok(Map.of("docId", docId, "result", result));
         } catch (RuntimeException failure) {
-            feishuGuard.readFailed(agent.runRef(), docId);
+            feishuGuard.readFailed(agent.runRef(), readKey);
             return feishuFailure("read", null, docId, failure);
         }
     }
@@ -868,9 +1125,10 @@ public class AgentMcpConfiguration {
         requireScopedSkill(task,view.id(),view.developmentStage());
         Long selectedVersion=scopedVersion(task,optionalLong(args,"versionId"));
         boolean nonRole=task!=null&&task.roleId()==0&&discovery.nonRole(actor.runRef());
-        if(nonRole)selectedVersion=currentNonRoleSkillVersion(key,selectedVersion);
+        boolean direct=direct(actor);
+        if(nonRole||direct)selectedVersion=currentNonRoleSkillVersion(key,selectedVersion);
         String content = readText(key,path,integer(args,"offset",0),bounded(args),selectedVersion);
-        if(nonRole&&"skill.md".equalsIgnoreCase(path))
+        if(direct||nonRole&&"skill.md".equalsIgnoreCase(path))
             recordNonRoleSkillRead(actor,task,key,view.id(),view.displayName(),selectedVersion,content);
         return ok(Map.of("skillKey", key, "path", path, "content", content, "offset", integer(args,"offset",0), "hasMore", content.length() >= bounded(args)));
     }
@@ -878,6 +1136,7 @@ public class AgentMcpConfiguration {
         var run=run(ex,"recommendation.submit");
         var task=retrievalGuard==null?null:retrievalGuard.task(run,"recommendation.submit",str(args,"taskId"));
         boolean nonRole=task!=null&&task.roleId()==0&&discovery.nonRole(run.runRef());
+        boolean direct=direct(run);
         if(!(args.get("items") instanceof List<?> list)||list.size()>20){
             if(nonRole)return ok(Map.of("status","REJECTED","code","NON_ROLE_RECOMMENDATION_LIMIT","maxItems",20));
             throw new IllegalArgumentException("items must contain 0..20 recommendations");
@@ -890,12 +1149,17 @@ public class AgentMcpConfiguration {
             String key=String.valueOf(submitted.get("skillKey"));
             var view=skills.get(key);
             requireScopedSkill(task,view.id(),view.developmentStage());
-            if(view.status()!=com.company.skillplatform.skill.domain.SkillStatus.ACTIVE||view.latestPublishedVersion()==null)continue;
-            var trustedVersion=nonRole?versions.findById(skills.currentAssistantVersion(key)).orElse(null):
+            if(view.status()!=com.company.skillplatform.skill.domain.SkillStatus.ACTIVE||!direct&&view.latestPublishedVersion()==null)continue;
+            var trustedVersion=(nonRole||direct)?versions.findById(skills.currentAssistantVersion(key)).orElse(null):
                     versions.findFirstBySkillIdAndLifecycleStatusInOrderByPublishedAtDesc(view.id(),
                             List.of(LifecycleStatus.PUBLISHED,LifecycleStatus.DEPRECATED)).orElse(null);
-            if(trustedVersion==null||!view.latestPublishedVersion().equals(trustedVersion.getVersion()))continue;
-            if(task!=null&&!hasArtifact(trustedVersion.getId(),runPlatform,runOsType)){
+            if(trustedVersion==null||!direct&&!view.latestPublishedVersion().equals(trustedVersion.getVersion()))continue;
+            if(direct && submitted.get("versionId") instanceof Number requested && requested.longValue()!=trustedVersion.getId())
+                throw new BusinessException("RETRIEVAL_VERSION_CHANGED","Skill 版本已变化，请重新查询",org.springframework.http.HttpStatus.CONFLICT);
+            String itemPlatform=direct&&submitted.get("platform") instanceof String platform?normalizePlatform(platform):runPlatform;
+            String itemOs=direct&&submitted.get("osType") instanceof String os?normalizeOs(os):runOsType;
+            if((task!=null||direct)&&!hasArtifact(trustedVersion.getId(),itemPlatform,itemOs)){
+                if(direct)throw new IllegalArgumentException("Skill has no compatible available artifact");
                 if(nonRole)return ok(Map.of("status","REJECTED","code","NON_ROLE_ARTIFACT_UNAVAILABLE","skillKey",key));
                 throw com.company.skillplatform.agent.application.RetrievalScopeGuard.denied();
             }
@@ -906,9 +1170,9 @@ public class AgentMcpConfiguration {
             trusted.put("version",trustedVersion.getVersion());trusted.put("versionId",trustedVersion.getId());
             trusted.put("developmentStage",view.developmentStage());trusted.put("priority",priority);
             trusted.put("reason",Objects.toString(submitted.get("reason"),""));
-            if(runPlatform!=null)trusted.put("platform",runPlatform);
-            if(runOsType!=null)trusted.put("osType",runOsType);
-            trusted.put("detailPath",detailPath(key,runPlatform,runOsType));
+            if(itemPlatform!=null)trusted.put("platform",itemPlatform);
+            if(itemOs!=null)trusted.put("osType",itemOs);
+            trusted.put("detailPath",detailPath(key,itemPlatform,itemOs));
             accepted.add(trusted);
         }
         if(nonRole){
@@ -925,6 +1189,8 @@ public class AgentMcpConfiguration {
             }
         }
         if(task!=null&&accepted.size()!=list.size())throw com.company.skillplatform.agent.application.RetrievalScopeGuard.denied();
+        if(direct&&(accepted.size()!=list.size()||accepted.stream().map(item->item.get("skillKey")).distinct().count()!=accepted.size()))
+            throw new IllegalArgumentException("Recommendations must be distinct and currently available");
         accepted=accepted.stream().map(com.company.skillplatform.agent.application.AgentAnswerPresentation::recommendationItem).toList();
         String summary = args.get("summary") == null ? "" : com.company.skillplatform.agent.application.AgentAnswerPresentation.clean(String.valueOf(args.get("summary")));
         String status=accepted.size()==list.size()?"VALID":accepted.isEmpty()?"EMPTY":"PARTIALLY_VALID";
@@ -932,6 +1198,15 @@ public class AgentMcpConfiguration {
         String payload=write(result);var existing=recommendations.findByRunRef(run.runRef());
         if(existing.isPresent()&&!existing.get().getPayload().equals(payload))throw new IllegalArgumentException("recommendation already submitted");
         if(existing.isEmpty()){var persistent=persistentRuns.findByRunKey(run.runRef()).orElse(null);recommendations.save(new AgentRecommendationEntity(run.runRef(),persistent,summary,status,payload));events.publish(run.runRef(),"recommendation.completed",new LinkedHashMap<>(result));}
+        if(direct){
+            int ordinal=0;
+            for(var item:accepted){
+                var reference=Map.<String,Object>of("ordinal",++ordinal,"title",item.get("displayName"),
+                        "skillKey",item.get("skillKey"),"sourceUrl",item.get("detailPath"));
+                retrievalPlans.recordDirect(run.runRef(),"recommendations","SKILL_RECOMMENDED",String.valueOf(item.get("skillKey")),
+                        String.valueOf(item.get("versionId")),"",reference);
+            }
+        }
         if(nonRole){
             int ordinal=0;
             for(var item:accepted){
@@ -943,13 +1218,20 @@ public class AgentMcpConfiguration {
         }
         return ok(result);
     }
-    private com.company.skillplatform.agent.domain.AgentRun run(io.modelcontextprotocol.server.McpSyncServerExchange ex, String capability, String... fallback) { HttpServletRequest req=(HttpServletRequest)ex.transportContext().get("request"); String h=req==null?null:req.getHeader("Authorization"); if(h==null||!h.startsWith("Bearer ")) throw new IllegalArgumentException("agent token required"); var run=runs.require(h.substring(7)); if(fallback.length>0){
+    private com.company.skillplatform.agent.domain.AgentRun run(io.modelcontextprotocol.server.McpSyncServerExchange ex, String capability, String... fallback) { HttpServletRequest req=(HttpServletRequest)ex.transportContext().get("request"); String h=req==null?null:req.getHeader("Authorization"); if(h==null||!h.startsWith("Bearer ")) throw new IllegalArgumentException("agent token required"); var run=runs.require(h.substring(7));
+        if("/internal/mcp/direct".equals(req.getServletPath())&&!direct(run))
+            throw new org.springframework.security.access.AccessDeniedException("This run cannot use direct Agent tools");
+        if(fallback.length>0){
             requireRoleSearchScope(run);
             var stored=intentPlans.load(run.runRef());
-            if(stored==null||!Integer.valueOf(3).equals(stored.get("schemaVersion"))){
+            if(stored==null||!(stored.get("schemaVersion") instanceof Number schema)||schema.intValue()<3){
                 runs.requireCapability(run,fallback[0]);
             }else runs.requireCapability(run,capability);
-        }else runs.requireCapability(run, capability);
+        }else {
+            if(Set.of("retrieval.task.propose","retrieval.task.refine").contains(capability)&&direct(run))
+                throw new BusinessException("DIRECT_MODE_NO_PLAN_REQUIRED","请直接调用查询工具，无需提交检索计划",org.springframework.http.HttpStatus.BAD_REQUEST);
+            runs.requireCapability(run, capability);
+        }
         if(retrievalGuard!=null)retrievalGuard.authorize(run,capability); var authorities=new java.util.ArrayList<org.springframework.security.core.authority.SimpleGrantedAuthority>(); authorities.add(new org.springframework.security.core.authority.SimpleGrantedAuthority("skill:browse")); authorities.add(new org.springframework.security.core.authority.SimpleGrantedAuthority("agent:mcp")); if("PLATFORM_PUBLIC_ONLY".equals(run.knowledgeScope())) authorities.add(new org.springframework.security.core.authority.SimpleGrantedAuthority("agent:platform-public")); var auth=new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(run.userId(), null, authorities); org.springframework.security.core.context.SecurityContextHolder.getContext().setAuthentication(auth); return run; }
     private void requireUserKnowledge(com.company.skillplatform.agent.domain.AgentRun run) { if("PLATFORM_PUBLIC_ONLY".equals(run.knowledgeScope())) throw new org.springframework.security.access.AccessDeniedException("This Agent session is restricted to public platform knowledge"); }
     private String readText(String key,String path,int offset,int max,Long versionId) {

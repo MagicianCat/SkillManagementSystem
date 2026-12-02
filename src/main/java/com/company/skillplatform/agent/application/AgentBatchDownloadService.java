@@ -81,15 +81,19 @@ public class AgentBatchDownloadService {
             String platform,String osType,Collection<Long> selection,boolean all,Long expectedTotal) {
         var run=runs.findByRunKeyAndSessionOwnerUserId(runKey,owner).orElseThrow(this::invalidCatalog);
         if(!"SUCCEEDED".equals(run.getStatus()))throw invalidCatalog();
-        var task=retrievalPlans.find(runKey).stream().flatMap(plan->plan.tasks().stream())
+        var direct=retrievalPlans.catalogViews(runKey).get(taskId);
+        if(direct!=null&&!"SKILL".equals(direct.kind()))throw invalidCatalog();
+        var task=direct==null?retrievalPlans.find(runKey).stream().flatMap(plan->plan.tasks().stream())
                 .filter(item->item.taskId().equals(taskId)&&"SKILL".equals(item.resourceKind())).findFirst()
-                .orElseThrow(this::invalidCatalog);
+                .orElseThrow(this::invalidCatalog):null;
         var seen=retrievalPlans.skillVersions(runKey,taskId);
         Set<Long> requested=selection==null?Set.of():new LinkedHashSet<>(selection);
         if(all&&!requested.isEmpty()||!all&&(requested.isEmpty()||!seen.keySet().containsAll(requested)))throw invalidCatalog();
         Map<Long,Long> current=new LinkedHashMap<>();
         for(int page=0;;page++){
-            var data=catalogs.list(owner,run.getSession().getKnowledgeScope(),task.roleId(),"SKILL",null,page,50);
+            String scope=run.getSession().getKnowledgeScope();
+            var data=direct==null?catalogs.list(owner,scope,task.roleId(),"SKILL",null,page,50):
+                    catalogs.listDirect(owner,scope,direct.roleId(),"SKILL",null,page,50,direct.keyword());
             if(all&&(expectedTotal==null||expectedTotal!=data.total()))throw invalidCatalog();
             for(var row:data.items()){
                 long id=((Number)row.get("id")).longValue();

@@ -70,6 +70,8 @@ public class AgentConversationService {
 
     @org.springframework.beans.factory.annotation.Value("${agent.retrieval.v3-enabled:false}")
     private boolean flexibleRetrievalEnabled;
+    @org.springframework.beans.factory.annotation.Value("${agent.retrieval.direct-enabled:false}")
+    private boolean directRetrievalEnabled;
 
     @org.springframework.beans.factory.annotation.Autowired private RetrievalPlanner retrievalPlanner;
     @org.springframework.beans.factory.annotation.Autowired private io.micrometer.core.instrument.MeterRegistry retrievalMetrics;
@@ -78,6 +80,13 @@ public class AgentConversationService {
 
     public com.company.skillplatform.knowledge.application.StructuredCatalogService.Page catalog(String runKey,long owner,String taskId,int page) {
         var run=requireRun(runKey,owner);
+        var direct=retrievalPlans.catalogViews(runKey).get(taskId);
+        if(direct!=null){
+            var result=catalogs.listDirect(owner,run.getSession().getKnowledgeScope(),direct.roleId(),
+                    direct.kind(),direct.category(),page,direct.size(),direct.keyword());
+            retrievalPlans.recordDirectCatalog(runKey,taskId,direct.kind(),result);
+            return result;
+        }
         var plan=retrievalPlans.find(runKey)
                 .orElseThrow(()->error("AGENT_CATALOG_NOT_FOUND","Run has no resource catalog",HttpStatus.NOT_FOUND));
         var task=plan.tasks().stream().filter(item->item.taskId().equals(taskId)&&plan.isCatalog(item)).findFirst()
@@ -89,6 +98,7 @@ public class AgentConversationService {
 
     public List<String> catalogIds(String runKey,long owner) {
         requireRun(runKey,owner);
+        if(retrievalPlans.isDirect(runKey))return List.copyOf(retrievalPlans.catalogViews(runKey).keySet());
         return retrievalPlans.find(runKey)
                 .stream().flatMap(plan->plan.tasks().stream().filter(plan::isCatalog))
                 .map(RetrievalPlanner.Task::taskId).toList();
@@ -133,7 +143,22 @@ public class AgentConversationService {
             String current=messages.findByRunAndRole(run,"USER").map(AgentMessageEntity::getContent).orElseThrow();
             List<String> recent=history.stream().limit(Math.max(0,history.size()-1)).skip(Math.max(0,history.size()-5)).map(AgentRuntimeClient.Message::content).toList();
             Map<String,Object> plan;
-            if(retrievalPlanner!=null&&flexibleRetrievalEnabled&&"skill-advisor".equals(session.getProfileKey())){
+            if(directRetrievalEnabled&&"skill-advisor".equals(session.getProfileKey())){
+                phase="direct_retrieval";
+                long started=System.nanoTime();
+                var fast=retrievalPlanner.fastCatalog(owner,session.getKnowledgeScope(),current);
+                if(!isRunning(runKey))return;
+                if(fast.isPresent()){
+                    var retrieval=fast.get();
+                    retrievalPlans.save(runKey,retrieval,"FAST_CATALOG");
+                    observeRoute(runKey,"FAST_CATALOG",started,null);
+                    completeRun(runKey,withMixedCatalog(runKey,"","FAST_CATALOG"));
+                    return;
+                }
+                plan=new LinkedHashMap<>(retrievalPlans.saveDirect(runKey));
+                plan.put("trustedReferences",retrievalPlans.directReferences(runKey));
+                observeRoute(runKey,"DSH_DIRECT",started,null);
+            }else if(retrievalPlanner!=null&&flexibleRetrievalEnabled&&"skill-advisor".equals(session.getProfileKey())){
                 phase="retrieval_plan";
                 long routeStarted=System.nanoTime();
                 var fast=discovery.selectRoleOption(runKey,owner,session.getKnowledgeScope(),current)
@@ -174,17 +199,26 @@ public class AgentConversationService {
             phase="issue_token";
             var issued=tokens.issueForRun(runKey,owner,session.getProfileKey(),session.getPlatform(),session.getOsType(),session.getKnowledgeScope());
             phase="runtime";
-            runtime.run(new AgentRuntimeClient.RunRequest(runKey,session.getSessionKey(),history,issued.token(),session.getPlatform(),session.getOsType(),run.getRunNo()==1,plan),event->handleRuntime(runKey,event));}
+            List<AgentRuntimeClient.Message> runtimeHistory=Integer.valueOf(4).equals(plan.get("schemaVersion"))
+                    ?history.subList(Math.max(0,history.size()-100),history.size()):history;
+            runtime.run(new AgentRuntimeClient.RunRequest(runKey,session.getSessionKey(),runtimeHistory,issued.token(),session.getPlatform(),session.getOsType(),run.getRunNo()==1,plan),event->handleRuntime(runKey,event));}
         catch(Exception e){
             Throwable cause=e;while(cause.getCause()!=null&&cause.getCause()!=cause)cause=cause.getCause();
             String code=switch(phase){
                 case "runtime"->"AGENT_RUNTIME_UNAVAILABLE";
                 case "issue_token"->"AGENT_RUN_TOKEN_FAILED";
+                case "direct_retrieval"->"AGENT_RETRIEVAL_UNAVAILABLE";
                 default->e.getMessage()!=null&&e.getMessage().startsWith("INTENT_MODEL_INVALID_RESPONSE")?"INTENT_MODEL_INVALID_RESPONSE":e.getMessage()!=null&&e.getMessage().startsWith("INTENT_PLAN_PERSIST_FAILED")?"INTENT_PLAN_PERSIST_FAILED":e.getMessage()!=null&&e.getMessage().contains("not configured")?"INTENT_MODEL_CONFIG_MISSING":"INTENT_MODEL_UNAVAILABLE";
             };
             String upstream=cause.getMessage()!=null&&cause.getMessage().matches("Decision Model HTTP [0-9]{3}")?cause.getMessage():"";
             log.error("[Yanshu][AGENT] event=agent.run.dispatch_failed runKey={} phase={} code={} causeType={} upstream={}",runKey,phase,code,cause.getClass().getSimpleName(),upstream,e);
-            AgentRunEntity failed=runs.findByRunKey(runKey).orElseThrow();if(List.of("PENDING","RUNNING").contains(failed.getStatus())){failed.failed(code,"intent".equals(phase)?"意图识别服务暂时不可用":"Agent runtime is temporarily unavailable");runs.save(failed);recordRun(runKey,"FAILED",code);events.publish(runKey,"run.failed",Map.of("runKey",runKey,"code",code,"message","intent".equals(phase)?"意图识别服务暂时不可用，请稍后重试":"Agent 服务暂时不可用，请稍后重试"));}}
+            String message=switch(phase){
+                case "intent"->"意图识别服务暂时不可用，请稍后重试";
+                case "direct_retrieval"->"资料服务暂时不可用，请稍后重试";
+                default->"Agent 服务暂时不可用，请稍后重试";
+            };
+            failRun(runKey,code,message);
+        }
     }
     private void observeRoute(String runKey,String route,long started,Long catalogTotal){
         long elapsed=System.nanoTime()-started;
@@ -203,9 +237,9 @@ public class AgentConversationService {
         Map<String,Object> data=new LinkedHashMap<>(event.data());data.put("runKey",runKey);
         switch(event.type()){
             case "message.delta"->{ /* Complete answers are formatted before delivery. */ }
-            case "tool.started"->{Map<String,Object> safe=safeToolData(data);mcpAudits.started(runKey,string(data.get("callId")),string(data.get("toolName")),safe);events.publish(runKey,event.type(),safe);}
-            case "tool.completed"->{Map<String,Object> safe=safeToolData(data);mcpAudits.completed(runKey,string(data.get("callId")),!Boolean.FALSE.equals(data.get("success")),string(data.get("errorCode")));events.publish(runKey,event.type(),safe);}
-            case "tool.failed"->{Map<String,Object> safe=safeToolData(data);mcpAudits.completed(runKey,string(data.get("callId")),false,string(data.get("errorCode")));events.publish(runKey,event.type(),safe);}
+            case "tool.started"->{Map<String,Object> safe=safeToolData(data);auditTool(runKey,()->mcpAudits.started(runKey,string(data.get("callId")),string(data.get("toolName")),data));events.publish(runKey,event.type(),safe);}
+            case "tool.completed"->{Map<String,Object> safe=safeToolData(data);auditTool(runKey,()->mcpAudits.completed(runKey,string(data.get("callId")),!Boolean.FALSE.equals(data.get("success")),string(data.get("errorCode"))));events.publish(runKey,event.type(),safe);}
+            case "tool.failed"->{Map<String,Object> safe=safeToolData(data);auditTool(runKey,()->mcpAudits.completed(runKey,string(data.get("callId")),false,string(data.get("errorCode"))));events.publish(runKey,event.type(),safe);}
             case "run.phase"->events.publish(runKey,"run.phase",safePhaseData(data));
             case "runtime.completed"->completeRun(runKey,runtimeAnswer(runKey,String.valueOf(data.getOrDefault("finalResponse",""))));
             case "runtime.retrying"->events.publish(runKey,"run.retrying",Map.of("runKey",runKey,"attempt",data.getOrDefault("attempt",2),"message","模型未生成最终回答，正在重新整理已检索结果…"));
@@ -214,7 +248,15 @@ public class AgentConversationService {
             default->{ }
         }
     }
+    private void auditTool(String runKey,Runnable write){
+        try{write.run();}
+        catch(RuntimeException error){
+            log.warn("event=agent.mcp.audit_unavailable runKey={} causeType={}",runKey,error.getClass().getSimpleName());
+        }
+    }
+
     private String runtimeAnswer(String runKey,String answer){
+        if(retrievalPlans!=null&&retrievalPlans.isDirect(runKey))return directAnswer(runKey,answer);
         if(discovery!=null&&discovery.discovering(runKey)){
             var run=runs.findByRunKey(runKey).orElseThrow();
             var session=run.getSession();
@@ -225,6 +267,32 @@ public class AgentConversationService {
         }
         if(discovery!=null&&discovery.nonRole(runKey))return nonRoleAnswer(runKey,answer);
         return withMixedCatalog(runKey,answer);
+    }
+
+    private String directAnswer(String runKey,String answer){
+        var sources=new LinkedHashMap<String,String>();
+        for(var source:retrievalPlans.directSources(runKey)){
+            if(source.get("sourceUrl") instanceof String url && !url.matches(".*[\\s<>()].*")
+                    &&(url.startsWith("/")&&!url.startsWith("//")||url.startsWith("https://"))){
+                sources.putIfAbsent(url,Objects.toString(source.get("title"),"查看原文").replaceAll("[\\[\\]\r\n]"," "));
+            }
+        }
+        var paginated=new LinkedHashMap<String,String>();
+        retrievalPlans.catalogViews(runKey).forEach((id,view)->{
+            if(view.initialTotal()==null||view.initialTotal()<=view.size())return;
+            String label=switch(view.kind()){
+                case "ASDM-TOOL" -> "ASDM 工具包目录";
+                case "SKILL" -> "Skill 目录";
+                default -> "Wiki 目录";
+            };
+            paginated.put(RetrievalPlanStore.catalogUrl(runKey,id),label+"（"+view.initialTotal()+" 项）");
+        });
+        var formatted=new StringBuilder(AgentAnswerPresentation.withCatalogLinks(answer,paginated));
+        if(!sources.isEmpty()){
+            formatted.append("\n\n**已核实的来源**");
+            sources.forEach((url,title)->formatted.append("\n- [").append(title).append("](").append(url).append(')'));
+        }
+        return formatted.toString();
     }
 
     private String nonRoleAnswer(String runKey,String answer){

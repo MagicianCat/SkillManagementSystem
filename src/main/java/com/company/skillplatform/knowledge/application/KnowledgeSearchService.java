@@ -91,8 +91,8 @@ public class KnowledgeSearchService {
             if("PREFER".equals(roleMode)&&insufficient(hits,limit)){
                 queryCount++;
                 var general=vectors.search(queryVector,new VectorStorePort.KnowledgeFilter(teamIds,platformOnly,
-                        mode==CategoryMode.STRICT?categoryFilter:null,List.of(),true),topK);
-                hits=merge(hits,roleHits(general,teamIds,platformOnly,List.of(),true,metadata,null));
+                        mode==CategoryMode.STRICT?categoryFilter:null,List.of(),true,resourceType),topK);
+                hits=merge(hits,roleHits(general,teamIds,platformOnly,List.of(),true,metadata,resourceType));
             }
             hits=preferTeamAudience(hits);
             if(roleRouted) hits=hits.stream().limit(36).toList();
@@ -228,7 +228,8 @@ public class KnowledgeSearchService {
                 });
         return fresh.stream().filter(hit->{
             var value=metadata.get(documentId(hit));
-            return (resourceType==null||resourceType.equals(value.resourceType()))
+            return (resourceType==null||resourceType.equals(value.resourceType())
+                    ||"DOCUMENT".equals(resourceType)&&value.sourceSystem()==null)
                     && (general?value.sourceSystem()==null:ids.isEmpty()||matches(value,ids));
         }).toList();
     }

@@ -101,8 +101,14 @@ public class WikiDocumentService {
 
     @Transactional(readOnly = true)
     public PageResponse<DocumentView> search(Long userId, Long teamId, String skillKey, String keyword, String knowledgeCategory, Pageable pageable) {
+        return search(userId,teamId,skillKey,keyword,knowledgeCategory,pageable,false);
+    }
+
+    private PageResponse<DocumentView> search(Long userId, Long teamId, String skillKey, String keyword,
+                                              String knowledgeCategory, Pageable pageable, boolean documentsOnly) {
         WikiKnowledgeCategory category = WikiKnowledgeCategory.parse(knowledgeCategory, null);
         Specification<WikiDocumentEntity> spec = visibility(userId);
+        if(documentsOnly)spec=spec.and(excludeAsdmPackages());
         Set<Long> visibleTeamIds = members.findByUserId(userId).stream().filter(m -> "ACTIVE".equals(m.getStatus()) && "ACTIVE".equals(m.getTeam().getStatus())).map(m -> m.getTeam().getId()).collect(Collectors.toSet());
         if (teamId != null) spec = spec.and((root, q, cb) -> cb.equal(root.get("teamId"), teamId));
         if (keyword != null && !keyword.isBlank()) spec = spec.and((root, q, cb) -> {
@@ -134,7 +140,17 @@ public class WikiDocumentService {
     @Transactional(readOnly = true)
     public PageResponse<DocumentView> search(Long userId, Long teamId, String skillKey, String keyword,
                                              String knowledgeCategory, String scope, Pageable pageable) {
-        if (scope == null || "ALL".equals(scope)) return search(userId, teamId, skillKey, keyword, knowledgeCategory, pageable);
+        return search(userId,teamId,skillKey,keyword,knowledgeCategory,scope,pageable,false);
+    }
+
+    @Transactional(readOnly = true)
+    public PageResponse<DocumentView> searchCatalogDocuments(Long userId,String keyword,String category,boolean platformOnly,Pageable pageable) {
+        return search(userId,null,null,keyword,category,platformOnly?"PLATFORM":null,pageable,true);
+    }
+
+    private PageResponse<DocumentView> search(Long userId, Long teamId, String skillKey, String keyword,
+                                              String knowledgeCategory, String scope, Pageable pageable, boolean documentsOnly) {
+        if (scope == null || "ALL".equals(scope)) return search(userId, teamId, skillKey, keyword, knowledgeCategory, pageable,documentsOnly);
         if ("TEAM".equals(scope)) {
             if (teamId == null) throw error("WIKI_TEAM_REQUIRED", "Team scope requires teamId", HttpStatus.BAD_REQUEST);
             return search(userId, teamId, skillKey, keyword, knowledgeCategory, pageable);
@@ -157,7 +173,12 @@ public class WikiDocumentService {
             List<Long> publicIds = promotionStore == null ? List.of() : promotionStore.publicDocumentIdsForSkillKey(skillKey);
             spec = spec.and((root, q, cb) -> root.get("id").in(publicIds));
         }
+        if(documentsOnly)spec=spec.and(excludeAsdmPackages());
         return PageResponse.from(documents.findAll(spec, limited(pageable)), document -> view(document, true));
+    }
+
+    private Specification<WikiDocumentEntity> excludeAsdmPackages() {
+        return (root,query,cb)->cb.or(cb.isNull(root.get("sourceEntryPath")),cb.notEqual(root.get("sourceEntryPath"),"ASDM-TOOL"));
     }
 
     @Transactional(readOnly = true)
