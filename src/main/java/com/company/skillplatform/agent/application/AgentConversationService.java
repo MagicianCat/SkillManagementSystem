@@ -146,7 +146,7 @@ public class AgentConversationService {
             if(directRetrievalEnabled&&"skill-advisor".equals(session.getProfileKey())){
                 phase="direct_retrieval";
                 long started=System.nanoTime();
-                var fast=retrievalPlanner.fastCatalog(owner,session.getKnowledgeScope(),current);
+                var fast=retrievalPlanner.directCatalog(owner,session.getKnowledgeScope(),current);
                 if(!isRunning(runKey))return;
                 if(fast.isPresent()){
                     var retrieval=fast.get();

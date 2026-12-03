@@ -12,6 +12,11 @@ public class RetrievalPlanner {
     private static final Pattern ASDM=Pattern.compile("asdm|工具包");
     private static final Pattern COMPLEX=Pattern.compile("不要|排除|比较|对比|区别|分别|总结|分析一下|做分析|推荐|然后|并且|再帮|再找|以及|如果|例如");
     private static final Pattern REFERENCE=Pattern.compile("刚才那个角色|刚才的角色|这个角色|该角色|上一个角色");
+    private static final Pattern ALL_CATALOG_RESOURCES = Pattern.compile("(?:全部|所有|完整|全量)\\s*(?:的\\s*)?(?:资源|资料|东西)|(?:资源|资料)\\s*(?:总览|清单|目录|列表)");
+    private static final Pattern PROJECT_CONTEXT = Pattern.compile("上下文|项目背景|项目资料");
+    private static final Pattern WIKI_CATALOG = Pattern.compile("(?<![a-z0-9_])wiki(?![a-z0-9_])|文档");
+    private static final Pattern ASDM_CATALOG = Pattern.compile("(?<![a-z0-9_])asdm(?![a-z0-9_])|工具(?:包|集)?");
+    private static final Pattern SKILL_CATALOG = Pattern.compile("(?<![a-z0-9_])skills?(?![a-z0-9_])|技能");
     private final QueryEntityResolver resolver;
     private final RetrievalPlanStore plans;
     private final boolean enabled;
@@ -24,6 +29,33 @@ public class RetrievalPlanner {
 
     public boolean mentionsRole(long user,String scope,String question){
         return !resolver.resolve(user,scope,question).isEmpty();
+    }
+
+    public Optional<Plan> directCatalog(long user,String scope,String query){
+        String text=QueryEntityResolver.normalize(query);
+        var mentions=resolver.resolve(user,scope,text);
+        if(mentions.stream().map(QueryEntityResolver.Mention::roleId).distinct().count()!=1)
+            return Optional.empty();
+
+        // A resource word inside a role name describes the role, not a requested catalog.
+        var objects=new StringBuilder(text);
+        for(var mention:mentions){
+            for(int i=mention.start();i<mention.end();i++)objects.setCharAt(i,' ');
+        }
+        var role=mentions.get(0);
+        boolean all=ALL_CATALOG_RESOURCES.matcher(objects).find();
+        boolean context=PROJECT_CONTEXT.matcher(objects).find();
+        boolean wiki=WIKI_CATALOG.matcher(objects).find();
+        var kinds=new LinkedHashMap<String,String>();
+        if(all||context||wiki)kinds.put("DOCUMENT",context&&!all?"PROJECT_CONTEXT":null);
+        if(all||ASDM_CATALOG.matcher(objects).find())kinds.put("ASDM-TOOL",null);
+        if(all||SKILL_CATALOG.matcher(objects).find())kinds.put("SKILL",null);
+        if(kinds.isEmpty())return Optional.empty();
+
+        var tasks=new ArrayList<Task>();
+        kinds.forEach((kind,category)->tasks.add(new Task("t"+(tasks.size()+1),role.roleId(),kind,
+                category,null,null,null,null,"CATALOG")));
+        return Optional.of(new Plan("CATALOG",tasks.get(0),List.of(role),tasks));
     }
 
     public Optional<Plan> fastCatalog(long user,String scope,String query){

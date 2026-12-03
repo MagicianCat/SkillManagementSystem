@@ -39,6 +39,34 @@ class RetrievalPlannerTest {
         assertThat(planner.fastCatalog(5, "USER_VISIBLE", catalog)).isEmpty();
     }
 
+    @Test void directCatalogFindsRoleAndResourceWordsInEitherOrder() {
+        var resolver = mock(QueryEntityResolver.class);
+        var planner = new RetrievalPlanner(resolver, mock(RetrievalPlanStore.class), true);
+        String role = "兼职asdm开发角色";
+        when(resolver.resolve(eq(5L), eq("USER_VISIBLE"), contains(role))).thenAnswer(invocation -> {
+            String text = invocation.getArgument(2);
+            int start = text.indexOf(role);
+            return List.of(new QueryEntityResolver.Mention(62, role, "source-a", start, start + role.length()));
+        });
+
+        for (String question : List.of("帮我找下" + role + "的全部skill", "有哪些技能可以看？是" + role + "的",
+                "我想查" + role + "，麻烦列下 SKILLS 谢谢")) {
+            assertThat(planner.directCatalog(5, "USER_VISIBLE", question).orElseThrow().tasks())
+                    .extracting(RetrievalPlanner.Task::resourceKind).containsExactly("SKILL");
+        }
+        assertThat(planner.directCatalog(5, "USER_VISIBLE", "看一下" + role + "的文档和工具集").orElseThrow().tasks())
+                .extracting(RetrievalPlanner.Task::resourceKind).containsExactly("DOCUMENT", "ASDM-TOOL");
+        assertThat(planner.directCatalog(5, "USER_VISIBLE", "所有资料都给我，" + role).orElseThrow().tasks())
+                .extracting(RetrievalPlanner.Task::resourceKind).containsExactly("DOCUMENT", "ASDM-TOOL", "SKILL");
+        assertThat(planner.directCatalog(5, "USER_VISIBLE", role)).isEmpty();
+        assertThat(planner.directCatalog(5, "USER_VISIBLE", "有哪些技能")).isEmpty();
+
+        when(resolver.resolve(5, "USER_VISIBLE", role+"的技能")).thenReturn(List.of(
+                new QueryEntityResolver.Mention(62, role, "source-a", 0, role.length()),
+                new QueryEntityResolver.Mention(63, role, "source-b", 0, role.length())));
+        assertThat(planner.directCatalog(5, "USER_VISIBLE", role+"的技能")).isEmpty();
+    }
+
     @Test void mixedRequestKeepsWikiAndRecommendationScopesIndependent() {
         var resolver=mock(QueryEntityResolver.class);
         var store=mock(RetrievalPlanStore.class);
