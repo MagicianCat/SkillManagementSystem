@@ -29,6 +29,7 @@ public class ExternalRoleCardService {
     private final ExternalResourceAdminService imports;
     private final TransactionTemplate transactions;
     private ExternalRoleWikiParentService roleWikiParents;
+    @org.springframework.beans.factory.annotation.Autowired private ExternalAutoPublishQueue autoQueue;
     @org.springframework.beans.factory.annotation.Autowired public void setRoleWikiParents(ExternalRoleWikiParentService value) { this.roleWikiParents=value; }
 
     public ExternalRoleCardService(JdbcTemplate db,ObjectMapper json,ExternalBulkImportService bulk,
@@ -68,6 +69,11 @@ public class ExternalRoleCardService {
         if(!Set.of("SKILL_PUBLISH_ALL","WIKI_IMPORT","ASDM_PUBLISH").contains(action))throw bad("卡片操作无效");
         Integer admin=db.queryForObject("SELECT COUNT(*) FROM iam_user u JOIN iam_user_role ur ON ur.user_id=u.id JOIN iam_role r ON r.id=ur.role_id WHERE u.id=? AND u.status='ACTIVE' AND r.role_key='ADMIN' AND r.status='ACTIVE'",Integer.class,actor);
         if(admin==null||admin==0)throw bad("只有超级管理员可以处理此卡片");
+        if (autoQueue!=null) {
+            String source=db.query("SELECT source_system FROM external_role_card_event WHERE id=?",
+                    (rs,n)->rs.getString(1),eventId).stream().findFirst().orElseThrow(()->bad("卡片已失效"));
+            autoQueue.requireLegacyMode(source);
+        }
         Map<String,Object> event=db.query("SELECT * FROM external_role_card_event WHERE id=?",rs->rs.next()?Map.ofEntries(
                 Map.entry("role_id",rs.getLong("role_id")),Map.entry("status",rs.getString("status")),Map.entry("resource_snapshot_json",rs.getString("resource_snapshot_json")),Map.entry("expires_at",rs.getTimestamp("expires_at"))):null,eventId);
         if(event==null)throw bad("卡片事件不存在");

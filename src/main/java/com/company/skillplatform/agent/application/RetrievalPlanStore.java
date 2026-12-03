@@ -199,6 +199,7 @@ public class RetrievalPlanStore {
             case "PROJECT_CONTEXT" -> "项目上下文";
             case "SKILL_TOOL" -> "Skill 与工具";
             case "FDE_WIKI" -> "FDE";
+            case "RULES" -> "规约";
             case "INTERNAL_KNOWLEDGE" -> "内部知识";
             default -> throw RetrievalScopeGuard.denied();
         };

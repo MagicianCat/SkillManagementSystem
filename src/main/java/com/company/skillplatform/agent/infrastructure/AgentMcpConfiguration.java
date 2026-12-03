@@ -149,7 +149,7 @@ public class AgentMcpConfiguration {
                                         "queryContext",Map.of("type","string"),"matchMode",Map.of("type","string","enum",List.of("EXACT_ONLY","EXACT_OR_FUZZY")),
                                         "resourceHint",Map.of("type","string")),
                                         List.of("name"),false,Map.of(),Map.of()), this::resolveExternalRoles),
-                        tool("search_knowledge", "Semantically search authorized Wiki snippets and linked Skills. Pass confirmed externalRoleIds with roleMode STRICT for explicit role limits or PREFER for role results with clearly labeled general fallback. Optional knowledgeCategory: SKILL_TOOL (Skill, ASDM tools, commands), PROJECT_CONTEXT (project background), INTERNAL_KNOWLEDGE (company knowledge), FDE_WIKI (FDE area), OTHER. Use PREFER for a confident single-topic hint; it falls back across categories. Use STRICT only when the user explicitly asks to limit the category. Omit the category for mixed or uncertain questions. Category never grants access. Cite the actual Wiki title and sourceUrl. Results include sourceUrl, downloadUrl, childDocuments and childrenTruncated, plus asdmToolDownloadUrl when present.",
+                        tool("search_knowledge", "Semantically search authorized Wiki snippets and linked Skills. Pass confirmed externalRoleIds with roleMode STRICT for explicit role limits or PREFER for role results with clearly labeled general fallback. Optional knowledgeCategory: SKILL_TOOL (Skill, ASDM tools, commands), PROJECT_CONTEXT (project background), RULES (rules and conventions), INTERNAL_KNOWLEDGE (company knowledge), FDE_WIKI (FDE area), OTHER. Use PREFER for a confident single-topic hint; it falls back across categories. Use STRICT only when the user explicitly asks to limit the category. Omit the category for mixed or uncertain questions. Category never grants access. Cite the actual Wiki title and sourceUrl. Results include sourceUrl, downloadUrl, childDocuments and childrenTruncated, plus asdmToolDownloadUrl when present.",
                                 knowledgeSearchSchema(), this::searchKnowledge),
                         tool("search_feishu_documents", "Search documents visible to the current Feishu user.",
                                 schema("object", List.of("query")), this::searchFeishu),
@@ -229,7 +229,7 @@ public class AgentMcpConfiguration {
                 "roleId", Map.of("type", "integer", "minimum", 0),
                 "resolutionId", Map.of("type", "string"),
                 "resourceKind", Map.of("type", "string", "enum", List.of("DOCUMENT","SKILL","ASDM-TOOL","RECOMMEND","CATEGORY","CATEGORY_PREFER","SKILL_READ","ROLE_CATALOG","KNOWLEDGE","WIKI_READ","FEISHU_READ")),
-                "category", Map.of("type", "string", "enum", List.of("PROJECT_CONTEXT","SKILL_TOOL","INTERNAL_KNOWLEDGE","FDE_WIKI","OTHER")),
+                "category", Map.of("type", "string", "enum", List.of("PROJECT_CONTEXT","SKILL_TOOL","RULES","INTERNAL_KNOWLEDGE","FDE_WIKI","OTHER")),
                 "strategy", Map.of("type", "string", "enum", List.of("CATALOG","SEMANTIC")),
                 "roleEvidence", Map.of("type", "string", "description", "Verbatim quoted role name from the current user message"),
                 "actionEvidence", Map.of("type", "string", "description", "Verbatim action phrase outside the role name"),
@@ -296,7 +296,7 @@ public class AgentMcpConfiguration {
         props.put("taskId",Map.of("type","string"));
         props.put("query",Map.of("type","string","minLength",1,"maxLength",1000));
         props.put("developmentStage",Map.of("type","string","enum",Arrays.stream(DevelopmentStage.values()).map(Enum::name).toList()));
-        props.put("knowledgeCategory",Map.of("type","string","enum",List.of("SKILL_TOOL","PROJECT_CONTEXT","INTERNAL_KNOWLEDGE","FDE_WIKI","OTHER")));
+        props.put("knowledgeCategory",Map.of("type","string","enum",List.of("SKILL_TOOL","PROJECT_CONTEXT","RULES","INTERNAL_KNOWLEDGE","FDE_WIKI","OTHER")));
         props.put("externalRoleIds", Map.of("type","array","items",Map.of("type","integer","minimum",1),"minItems",1,"maxItems",10,"uniqueItems",true));
         props.put("roleMode",Map.of("type","string","enum",List.of("STRICT","PREFER")));
         props.put("categoryMode",Map.of("type","string","enum",List.of("PREFER","STRICT")));

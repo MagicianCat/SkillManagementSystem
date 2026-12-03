@@ -26,6 +26,9 @@ public class ExternalRoleCardWorker {
     private final IamUserRoleRepository roles;
     private final FeishuProperties feishu;
     private final boolean enabled;
+    @org.springframework.beans.factory.annotation.Value("${integration.external.role-update-card.enabled:true}") private boolean resultCardsEnabled;
+    @org.springframework.beans.factory.annotation.Autowired private ExternalAutoPublishQueue autoQueue;
+    @org.springframework.beans.factory.annotation.Autowired private org.springframework.transaction.support.TransactionTemplate transactions;
 
     public ExternalRoleCardWorker(JdbcTemplate db,ObjectMapper json,ExternalRoleCardFactory factory,CollabFeishuChatGateway chats,
             IamUserRoleRepository roles,FeishuProperties feishu,
@@ -33,25 +36,62 @@ public class ExternalRoleCardWorker {
         this.db=db;this.json=json;this.factory=factory;this.chats=chats;this.roles=roles;this.feishu=feishu;this.enabled=enabled;
     }
 
-    @Scheduled(fixedDelayString="${integration.external.role-card.poll-ms:5000}")
+    @Scheduled(fixedDelayString="${integration.external.role-card.poll-ms:1000}")
     public void poll() {
         reconcileActions();
         db.update("UPDATE external_role_card_event SET status='EXPIRED',next_attempt_at=NULL WHERE expires_at<=NOW(3) AND status IN ('PENDING','PARTIAL','FAILED','SENT')");
-        if(!enabled)return;
+        if(!enabled && !resultCardsEnabled)return;
         if(!feishu.eventEnabled()) {log.warn("event=external.role.card.paused reason=feishu_long_connection_disabled");return;}
-        List<Long> ids=db.query("SELECT id FROM external_role_card_event WHERE (status='PENDING' OR (status IN ('PARTIAL','FAILED') AND next_attempt_at IS NOT NULL AND next_attempt_at<=NOW(3))) AND expires_at>NOW(3) ORDER BY id LIMIT 1",(rs,n)->rs.getLong(1));
-        if(ids.isEmpty())return;
-        long eventId=ids.get(0);
-        if(db.update("UPDATE external_role_card_event SET status='SENDING',attempt_count=attempt_count+1 WHERE id=? AND status IN ('PENDING','PARTIAL','FAILED')",eventId)!=1)return;
+        Long eventId=transactions.execute(status->{
+            db.queryForObject("SELECT id FROM external_auto_publish_gate WHERE id=3 FOR UPDATE",Integer.class);
+            if (db.queryForObject("SELECT next_at>NOW(3) FROM external_card_send_gate WHERE id=1",Boolean.class)) return null;
+            var ids=db.query("""
+                    SELECT id FROM external_role_card_event WHERE expires_at>NOW(3)
+                      AND ((update_batch_id IS NOT NULL AND ?) OR (update_batch_id IS NULL AND ?))
+                      AND (status='PENDING' OR (status IN ('PARTIAL','FAILED') AND next_attempt_at<=NOW(3))
+                        OR (status='SENDING' AND send_lease_until<=NOW(3)))
+                    ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+                    """,(rs,n)->rs.getLong(1),resultCardsEnabled,enabled);
+            if (ids.isEmpty()) return null;
+            long id=ids.get(0);
+            db.update("""
+                    UPDATE external_role_card_event SET status='SENDING',attempt_count=attempt_count+1,
+                      send_lease_until=TIMESTAMPADD(SECOND,120,NOW(3)) WHERE id=?
+                    """,id);
+            db.update("UPDATE external_card_send_gate SET next_at=TIMESTAMPADD(SECOND,1,NOW(3)) WHERE id=1");
+            return id;
+        });
+        if (eventId==null) return;
         try {
             Map<String,Object> event=db.queryForMap("SELECT * FROM external_role_card_event WHERE id=?",eventId);
+            if (event.get("update_batch_id")==null && autoQueue.enabledFor((String)event.get("source_system"))) {
+                db.update("UPDATE external_role_card_event SET status='EXPIRED',send_lease_until=NULL WHERE id=?",eventId);
+                return;
+            }
             Map<String,Object> snapshot=factory.prepare(eventId,event.get("resource_snapshot_json"));
             db.update("UPDATE external_role_card_event SET resource_snapshot_json=? WHERE id=?",json.writeValueAsString(snapshot),eventId);
             Object card=factory.card(event,snapshot);
             for(IamUserEntity admin:roles.findActiveSuperAdmins())
-                db.update("INSERT IGNORE INTO external_role_card_delivery(event_id,recipient_user_id) VALUES(?,?)",eventId,admin.getId());
-            List<Map<String,Object>> deliveries=db.queryForList("SELECT d.id,d.recipient_user_id,u.feishu_open_id,u.identity_provider,u.external_user_id,u.username FROM external_role_card_delivery d JOIN iam_user u ON u.id=d.recipient_user_id WHERE d.event_id=? AND d.status IN ('PENDING','RETRY_WAIT') AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=NOW(3))",eventId);
-            for(var delivery:deliveries)send(eventId,delivery,card);
+                if (admin.getIdentityProvider()!=com.company.skillplatform.user.domain.IdentityProviderType.SYSTEM) db.update("INSERT IGNORE INTO external_role_card_delivery(event_id,recipient_user_id) VALUES(?,?)",eventId,admin.getId());
+            db.update("""
+                    UPDATE external_role_card_delivery d SET d.status='SKIPPED_INACTIVE'
+                    WHERE d.event_id=? AND d.status IN ('PENDING','RETRY_WAIT') AND NOT EXISTS (
+                      SELECT 1 FROM iam_user u JOIN iam_user_role ur ON ur.user_id=u.id JOIN iam_role r ON r.id=ur.role_id
+                      WHERE u.id=d.recipient_user_id AND u.status='ACTIVE' AND u.identity_provider<>'SYSTEM'
+                        AND r.status='ACTIVE' AND r.role_key='ADMIN')
+                    """,eventId);
+            var deliveries=db.queryForList("""
+                    SELECT d.id,d.recipient_user_id,u.feishu_open_id,u.identity_provider,u.external_user_id,u.username
+                    FROM external_role_card_delivery d JOIN iam_user u ON u.id=d.recipient_user_id
+                    WHERE d.event_id=? AND d.status IN ('PENDING','RETRY_WAIT')
+                      AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=NOW(3)) ORDER BY d.id LIMIT 1
+                    """,eventId);
+            if (!deliveries.isEmpty()) send(eventId,deliveries.get(0),card);
+            int waiting=db.queryForObject("SELECT COUNT(*) FROM external_role_card_delivery WHERE event_id=? AND status='PENDING'",Integer.class,eventId);
+            if (waiting>0) {
+                db.update("UPDATE external_role_card_event SET status='PENDING',send_lease_until=NULL WHERE id=?",eventId);
+                return;
+            }
             int sent=db.queryForObject("SELECT COUNT(*) FROM external_role_card_delivery WHERE event_id=? AND status='SENT'",Integer.class,eventId);
             int retry=db.queryForObject("SELECT COUNT(*) FROM external_role_card_delivery WHERE event_id=? AND status='RETRY_WAIT'",Integer.class,eventId);
             int failed=db.queryForObject("SELECT COUNT(*) FROM external_role_card_delivery WHERE event_id=? AND status='FAILED'",Integer.class,eventId);

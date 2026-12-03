@@ -12,7 +12,7 @@ public final class AgentAnswerPresentation {
             +"|(?i)(?:\\*{1,2}|`)?(?:externalRoleIds?|wikiId|documentId|roleIds?|assetId|resourceId|revisionId|versionId|taskId|runId|catalogId)[ \\t]*(?:\\*{1,2}|`)?[ \\t]*[:：=#]?\\s*(?:\\*{1,2}|`)?(?:\\[[0-9, \\t]+\\]|[0-9]+|t[0-9]+|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\\*{1,2}|`)?");
     private static final Map<String,String> LABELS = Map.ofEntries(
             Map.entry("FDE_WIKI","FDE 专区"),Map.entry("PROJECT_CONTEXT","项目上下文"),
-            Map.entry("INTERNAL_KNOWLEDGE","内部知识"),Map.entry("SKILL_TOOL","Skill 与工具"),
+            Map.entry("RULES","规约"),Map.entry("INTERNAL_KNOWLEDGE","企业内部知识"),Map.entry("SKILL_TOOL","Skill 与工具"),
             Map.entry("OTHER","其他知识"),Map.entry("BACKEND_CODING","后端编码"),
             Map.entry("PLATFORM_PUBLIC_ONLY","仅平台公开资料"),Map.entry("USER_VISIBLE","当前可见资料"),
             Map.entry("PLATFORM","平台发布版"),Map.entry("TEAM","团队版"),

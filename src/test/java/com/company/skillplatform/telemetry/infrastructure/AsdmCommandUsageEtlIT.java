@@ -37,8 +37,8 @@ class AsdmCommandUsageEtlIT {
                     """);
             long resource = jdbc.queryForObject("SELECT id FROM external_resource WHERE external_resource_id='tool-1'", Long.class);
             jdbc.update("""
-                    INSERT INTO external_resource_version(resource_id,file_name,size_bytes,sha256,object_key,storage_status)
-                    VALUES(?,'tool.zip',1,REPEAT('a',64),'it/tool.zip','READY')
+                    INSERT INTO external_resource_version(resource_id,resource_type,file_name,size_bytes,sha256,object_key,storage_status)
+                    VALUES(?,'ASDM-TOOL','tool.zip',1,REPEAT('a',64),'it/tool.zip','READY')
                     """, resource);
             long version = jdbc.queryForObject("SELECT id FROM external_resource_version WHERE resource_id=?", Long.class, resource);
             jdbc.update("""

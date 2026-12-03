@@ -12,7 +12,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class KnowledgeRoleMetadataSync {
     private static final String UPSERT = """
-             ON DUPLICATE KEY UPDATE desired_generation=desired_generation+1,
+             ON DUPLICATE KEY UPDATE desired_generation=knowledge_role_metadata_sync.desired_generation+1,
              attempts=0,last_error_code=NULL,next_attempt_at=NOW(3),
              status=IF(knowledge_role_metadata_sync.status='RUNNING','RUNNING','PENDING')
             """;
@@ -46,7 +46,18 @@ public class KnowledgeRoleMetadataSync {
                 """,id);
     }
 
-    public void enqueueForResource(long resourceId) { enqueueMatching("r.id=?", resourceId); }
+    public void enqueueForResource(long resourceId) {
+        db.update("""
+                INSERT INTO knowledge_role_metadata_sync(document_id)
+                SELECT d.id FROM external_resource r JOIN wiki_document d
+                  ON d.source_system=r.source_system AND d.source_resource_id=r.external_resource_id
+                WHERE r.id=? AND d.status='ACTIVE'
+                """ + UPSERT, resourceId);
+    }
+
+    public void enqueueDocument(long documentId) {
+        db.update("INSERT INTO knowledge_role_metadata_sync(document_id) VALUES(?)" + UPSERT, documentId);
+    }
 
     public void enqueueForRole(String source, String externalRoleId) {
         enqueueMatching("""

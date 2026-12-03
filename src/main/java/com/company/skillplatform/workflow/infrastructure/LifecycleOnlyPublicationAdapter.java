@@ -23,6 +23,8 @@ import org.springframework.stereotype.Component;
 @Component
 public class LifecycleOnlyPublicationAdapter implements PublicationPort {
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(LifecycleOnlyPublicationAdapter.class);
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.company.skillplatform.external.ExternalPublicationStorage externalStorage;
     private final AdapterRegistry registry;
     private final SkillFileService files;
     private final ObjectStoragePort storage;
@@ -63,8 +65,10 @@ public class LifecycleOnlyPublicationAdapter implements PublicationPort {
                 String objectKey = "skills/" + version.getSkill().getSkillKey() + "/artifacts/" + base + ".zip";
                 String fileName = "skill-" + version.getCandidateVersion() + "-"
                         + adapter.platformKey().toLowerCase() + "-" + os.name().toLowerCase() + ".zip";
-                storage.put(objectKey, new ByteArrayInputStream(result.artifact()), result.artifact().length,
-                        result.contentType());
+                if (externalStorage==null) storage.put(objectKey,new ByteArrayInputStream(result.artifact()),
+                        result.artifact().length,result.contentType());
+                else objectKey=externalStorage.put(objectKey,new ByteArrayInputStream(result.artifact()),
+                        result.artifact().length,result.contentType());
                 artifacts.save(new SkillArtifactEntity(version, platform, os.name(), "PLATFORM_SKILL", objectKey,
                         fileName, result.artifact().length, result.sha256(), adapter.adapterVersion(), null));
                 log.info("event=artifact.built requestId={} versionId={} skillKey={} platform={} osType={} adapterVersion={} sizeBytes={}",

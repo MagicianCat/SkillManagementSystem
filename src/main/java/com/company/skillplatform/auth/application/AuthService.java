@@ -168,7 +168,7 @@ public class AuthService {
     private IamUserEntity activeUser(Long userId) {
         IamUserEntity user = users.findById(userId)
                 .orElseThrow(() -> new BusinessException("AUTHENTICATION_INVALID", "Authentication is no longer valid", HttpStatus.UNAUTHORIZED));
-        if (user.getStatus() != UserStatus.ACTIVE)
+        if (user.getStatus() != UserStatus.ACTIVE || user.getIdentityProvider() == IdentityProviderType.SYSTEM)
             throw new BusinessException("AUTHENTICATION_INVALID", "Authentication is no longer valid", HttpStatus.UNAUTHORIZED);
         return user;
     }

@@ -19,7 +19,7 @@ import org.springframework.http.HttpStatus;
  * ASDM 工具集分类元数据的序列化与校验。
  * <p>{@code asdmCommands[].toolName} 表示内层 ZIP 中 {@code .asdm/toolsets/} 下的一级目录名
  * （工具集名），不是 {@code actions/*.md} 命令名。接收端只做格式与同数组去重校验；
- * 工具集是否真实存在以及分类是否合法，只在管理员导入时校验。
+ * 工具集是否真实存在以及分类是否合法，只在发布时校验。
  */
 final class AsdmCommandSupport {
     static final int MAX_PAYLOAD_BYTES = 256 * 1024;
@@ -77,7 +77,7 @@ final class AsdmCommandSupport {
     }
 
     /**
-     * 管理员导入阶段解析。先复用接收阶段的格式与去重规则，再校验一级分类是否有效。
+     * 发布阶段解析。先复用接收阶段的格式与去重规则，再校验一级分类是否有效。
      * resolver 返回一级分类对应的 DevelopmentStage 枚举名；返回 null 表示分类无效。
      */
     static List<ToolsetCategory> parse(JsonNode root, Function<String, String> resolver) {

@@ -36,22 +36,40 @@ class ExternalResourceAdminServiceTest {
     }
 
     @Test void listsNestedMarkdownButNotOtherFiles() throws Exception {
-        when(db.queryForList(eq("SELECT v.*,r.resource_type FROM external_resource_version v JOIN external_resource r ON r.id=v.resource_id WHERE v.id=? AND v.storage_status='AVAILABLE'"),eq(7L)))
+        when(db.queryForList(eq("SELECT v.* FROM external_resource_version v WHERE v.id=? AND v.storage_status='AVAILABLE'"),eq(7L)))
                 .thenReturn(List.of(Map.of("resource_type","DOCUMENT","object_key","raw/7")));
         when(storage.get("raw/7")).thenAnswer(call -> new ByteArrayInputStream(zip(Map.of("a/intro.md","hello","image.png","binary"))));
         assertEquals(List.of("a/intro.md"),service.documents(7L).stream().map(ExternalResourceAdminService.DocumentEntry::path).toList());
         assertEquals("hello",service.documentContent(7L,"a/intro.md"));
     }
 
+    @Test void storedOnlyVersionsCannotBeParsedEvenWhenTheyContainMarkdown() {
+        String sql="SELECT v.* FROM external_resource_version v WHERE v.id=? AND v.storage_status='AVAILABLE'";
+        for (String type : List.of("RULES","CONTEXT")) {
+            when(db.queryForList(eq(sql),eq(10L)))
+                    .thenReturn(List.of(Map.of("resource_type",type,"object_key","raw/10")));
+            assertEquals("RESOURCE_TYPE_MISMATCH",assertThrows(BusinessException.class,()->service.documents(10L)).getCode());
+            assertEquals("RESOURCE_TYPE_MISMATCH",assertThrows(BusinessException.class,()->service.prepareSkill(10L)).getCode());
+        }
+        org.mockito.Mockito.verifyNoInteractions(storage);
+    }
+
+    @Test void rejectsDuplicateNormalizedPathsBeforePublishingAnyDocument() throws Exception {
+        String sql="SELECT v.* FROM external_resource_version v WHERE v.id=? AND v.storage_status='AVAILABLE'";
+        when(db.queryForList(eq(sql),eq(11L))).thenReturn(List.of(Map.of("resource_type","DOCUMENT","object_key","raw/11")));
+        when(storage.get("raw/11")).thenAnswer(call -> new ByteArrayInputStream(zip(Map.of("guide.md","one","./guide.md","two"))));
+        assertEquals("ZIP_PATH_INVALID",assertThrows(BusinessException.class,()->service.documentBytes(11L)).getCode());
+    }
+
     @Test void rejectsTraversalAtPreviewTime() throws Exception {
-        when(db.queryForList(eq("SELECT v.*,r.resource_type FROM external_resource_version v JOIN external_resource r ON r.id=v.resource_id WHERE v.id=? AND v.storage_status='AVAILABLE'"),eq(8L)))
+        when(db.queryForList(eq("SELECT v.* FROM external_resource_version v WHERE v.id=? AND v.storage_status='AVAILABLE'"),eq(8L)))
                 .thenReturn(List.of(Map.of("resource_type","DOCUMENT","object_key","raw/8")));
         when(storage.get("raw/8")).thenAnswer(call -> new ByteArrayInputStream(zip(Map.of("../escape.md","no"))));
         assertThrows(BusinessException.class,()->service.documents(8L));
     }
 
     @Test void rejectsSymlinkAtPreviewTime() throws Exception {
-        when(db.queryForList(eq("SELECT v.*,r.resource_type FROM external_resource_version v JOIN external_resource r ON r.id=v.resource_id WHERE v.id=? AND v.storage_status='AVAILABLE'"),eq(9L)))
+        when(db.queryForList(eq("SELECT v.* FROM external_resource_version v WHERE v.id=? AND v.storage_status='AVAILABLE'"),eq(9L)))
                 .thenReturn(List.of(Map.of("resource_type","DOCUMENT","object_key","raw/9")));
         ByteArrayOutputStream out=new ByteArrayOutputStream();
         try (ZipArchiveOutputStream zip=new ZipArchiveOutputStream(out)) {

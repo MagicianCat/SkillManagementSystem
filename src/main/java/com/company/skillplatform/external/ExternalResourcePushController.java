@@ -27,6 +27,7 @@ public class ExternalResourcePushController {
     private final Map<String, String> keys;
     private final Map<String, Window> windows = new ConcurrentHashMap<>();
     private final int requestsPerMinute;
+    @org.springframework.beans.factory.annotation.Autowired private ExternalReceiveLimits limits;
 
     public ExternalResourcePushController(ExternalResourceService service, ObjectMapper mapper,
             @Value("${integration.external.api-keys-json:{}}") String keysJson,
@@ -62,11 +63,19 @@ public class ExternalResourcePushController {
                 !MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), apiKey.getBytes(StandardCharsets.UTF_8))) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(new ApiResponse(4002, "unauthorized", null));
         }
-        if (!windows.computeIfAbsent(body.sourceSystem(), ignored -> new Window()).allow(requestsPerMinute))
-            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(new ApiResponse(4290,"rate_limited",null));
+        long bytes = files == null ? 0 : files.values().stream().flatMap(List::stream).mapToLong(MultipartFile::getSize).sum();
+        if (limits != null && (limits.oversized(bytes) || limits.oversized(request.getContentLengthLong())))
+            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(new ApiResponse(4001, "request_too_large", null));
+        boolean allowed = limits != null ? limits.allow(body.sourceSystem(), requestsPerMinute)
+                : windows.computeIfAbsent(body.sourceSystem(), ignored -> new Window()).allow(requestsPerMinute);
+        if (!allowed || limits != null && !limits.tryAcquire())
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).header("Retry-After","60")
+                    .body(new ApiResponse(4290,"rate_limited",null));
         String requestId=com.company.skillplatform.common.logging.LogContext.requestId();
         if("-".equals(requestId))requestId=request.getRequestId();
-        ExternalResourceService.PushResult result = service.push(body, files, requestId);
+        ExternalResourceService.PushResult result;
+        try { result = service.push(body, files, requestId); }
+        finally { if (limits != null) limits.release(); }
         int code = result.failed() == 0 ? 0 : result.failed() == result.total() ? 1002 : 1001;
         HttpStatus status = code == 1002 ? HttpStatus.UNPROCESSABLE_ENTITY : HttpStatus.OK;
         return ResponseEntity.status(status).body(new ApiResponse(code,

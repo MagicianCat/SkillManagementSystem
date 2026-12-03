@@ -12,6 +12,8 @@ public class ExternalWikiRoleResolver {
             d.source_system=r.source_system AND d.source_resource_id=r.external_resource_id
             AND ((r.resource_type='DOCUMENT' AND d.source_entry_path IS NOT NULL AND d.source_entry_path<>'ASDM-TOOL')
               OR (r.resource_type='ASDM-TOOL' AND d.source_entry_path='ASDM-TOOL'))
+            AND NOT EXISTS (SELECT 1 FROM external_publish_binding eb WHERE eb.target_type='WIKI'
+              AND eb.target_id=d.id AND eb.sync_status<>'CURRENT')
             """;
     private final NamedParameterJdbcTemplate db;
     public ExternalWikiRoleResolver(NamedParameterJdbcTemplate db) { this.db = db; }
@@ -35,7 +37,9 @@ public class ExternalWikiRoleResolver {
             batch.forEach(id -> result.put(id, ExternalRoleMetadata.LOCAL));
             Map<Long, List<ExternalRoleMetadata.Role>> roles = new HashMap<>();
             db.query("""
-                    SELECT d.id, d.source_system, d.source_resource_id, r.resource_type,
+                    SELECT d.id, d.source_system, d.source_resource_id,
+                           COALESCE(r.resource_type,CASE WHEN d.source_entry_path='ASDM-TOOL' THEN 'ASDM-TOOL'
+                             WHEN d.source_entry_path IS NOT NULL THEN 'DOCUMENT' END) AS resource_type,
                            er.id role_id, er.role_name, er.external_role_id
                     FROM wiki_document d LEFT JOIN external_resource r ON
                     """ + SOURCE_MATCH + """
@@ -49,8 +53,6 @@ public class ExternalWikiRoleResolver {
                 if (result.get(id).equals(ExternalRoleMetadata.LOCAL)) {
                     result.put(id, new ExternalRoleMetadata(rs.getString("source_system"),
                             rs.getString("source_resource_id"), type, List.of()));
-                    if (type == null) org.slf4j.LoggerFactory.getLogger(getClass()).warn(
-                            "event=external_wiki_source_unresolved documentId={}", id);
                 }
                 long roleId = rs.getLong("role_id");
                 if (!rs.wasNull()) roles.computeIfAbsent(id, ignored -> new ArrayList<>()).add(

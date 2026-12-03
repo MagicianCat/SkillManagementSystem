@@ -67,7 +67,7 @@ public class ExternalResourceAdminService {
     }
 
     public List<Map<String,Object>> resources(Long roleId, String type, String keyword, int page, int size) {
-        StringBuilder sql = new StringBuilder("SELECT r.id,r.source_system AS sourceSystem,r.external_resource_id AS externalResourceId,r.resource_type AS resourceType,r.name,r.description,r.development_stage AS developmentStage,r.sub_stage_key AS subStageKey,r.current_version_id AS currentVersionId,v.external_version AS externalVersion,v.size_bytes AS sizeBytes,v.received_at AS receivedAt,rr.role_id AS roleId FROM external_resource r JOIN external_role_resource rr ON rr.resource_id=r.id LEFT JOIN external_resource_version v ON v.id=r.current_version_id WHERE 1=1");
+        StringBuilder sql = new StringBuilder("SELECT r.id,r.source_system AS sourceSystem,r.external_resource_id AS externalResourceId,r.resource_type AS resourceType,r.name,r.description,r.development_stage AS developmentStage,r.sub_stage_key AS subStageKey,r.current_version_id AS currentVersionId,r.desired_generation AS desiredGeneration,r.published_generation AS publishedGeneration,                 CASE WHEN r.resource_type IN ('RULES','CONTEXT') THEN 'STORED_ONLY' ELSE COALESCE(j.status,'LEGACY') END AS autoPublishStatus,                 j.id AS autoPublishJobId,j.last_error_code AS lastErrorCode,j.last_error_message AS lastErrorMessage,v.external_version AS externalVersion,v.size_bytes AS sizeBytes,v.received_at AS receivedAt,rr.role_id AS roleId FROM external_resource r JOIN external_role_resource rr ON rr.resource_id=r.id LEFT JOIN external_resource_version v ON v.id=r.current_version_id LEFT JOIN external_auto_publish_job j ON j.resource_id=r.id AND j.generation=r.desired_generation WHERE 1=1");
         List<Object> args = new ArrayList<>();
         if (roleId != null) { sql.append(" AND rr.role_id=?"); args.add(roleId); }
         if (type != null && !type.isBlank()) { sql.append(" AND r.resource_type=?"); args.add(type); }
@@ -79,11 +79,11 @@ public class ExternalResourceAdminService {
     }
 
     public List<Map<String,Object>> versions(Long resourceId) {
-        return db.queryForList("SELECT v.id,v.external_version AS externalVersion,v.file_name AS fileName,v.size_bytes AS sizeBytes,v.sha256,v.storage_status AS storageStatus,v.development_stage AS developmentStage,v.sub_stage_key AS subStageKey,v.received_at AS receivedAt FROM external_resource_version v WHERE v.resource_id=? ORDER BY v.id DESC",resourceId);
+        return db.queryForList("SELECT v.id,v.resource_type AS resourceType,v.external_version AS externalVersion,v.file_name AS fileName,v.size_bytes AS sizeBytes,v.sha256,v.storage_status AS storageStatus,v.development_stage AS developmentStage,v.sub_stage_key AS subStageKey,v.received_at AS receivedAt FROM external_resource_version v WHERE v.resource_id=? ORDER BY v.id DESC",resourceId);
     }
 
     public List<Map<String,Object>> imports(Long versionId) {
-        return db.queryForList("SELECT id,external_role_id AS externalRoleId,entry_path AS entryPath,target_type AS targetType,target_id AS targetId,draft_version_id AS draftVersionId,action,result,error_code AS errorCode,operator_id AS operatorId,created_at AS createdAt FROM external_import_record WHERE resource_version_id=? ORDER BY id DESC",versionId);
+        return db.queryForList("SELECT id,external_role_id AS externalRoleId,entry_path AS entryPath,target_type AS targetType,target_id AS targetId,draft_version_id AS draftVersionId,action,result,error_code AS errorCode,operator_id AS operatorId,auto_job_id AS autoJobId,generation,created_at AS createdAt FROM external_import_record WHERE resource_version_id=? ORDER BY id DESC",versionId);
     }
 
     public Download download(Long versionId) {
@@ -107,7 +107,7 @@ public class ExternalResourceAdminService {
                     SELECT s.skill_key FROM external_import_record i
                     JOIN external_resource_version v ON v.id=i.resource_version_id
                     JOIN skill s ON s.id=i.target_id
-                    WHERE v.resource_id=? AND i.target_type='SKILL' AND i.result='SUCCESS'
+                    WHERE v.resource_id=? AND v.resource_type='SKILL' AND i.target_type='SKILL' AND i.result='SUCCESS'
                     ORDER BY i.id DESC LIMIT 1
                     """,(rs,index)->rs.getString(1),source.get("resource_id")).stream().findFirst();
             String key=bound.orElseGet(()->{
@@ -172,6 +172,7 @@ public class ExternalResourceAdminService {
     public SkillImportResult importSkill(Long versionId, SkillImportRequest request, Long actorId, String requestId) {
         if(request==null||request.skillKey()==null) throw bad("INVALID_SKILL_KEY","请使用接口返回的 Skill Key");
         return transactions.execute(status -> {
+            requireCurrentVersion(versionId,"SKILL");
             var preparation=prepareSkillForImport(versionId);
             if(!preparation.skillKey().equals(request.skillKey()))
                 throw bad("SKILL_KEY_MISMATCH","Skill Key 已由来源资源绑定，请重新解析并使用返回的 Key");
@@ -183,7 +184,9 @@ public class ExternalResourceAdminService {
             if (existing!=null && !request.confirmExisting()) throw bad("SKILL_KEY_EXISTS","该来源资源已绑定 Skill，请确认更新");
             String subStageKey=(String)sourceVersion.get("sub_stage_key");
             Long categoryId=request.categoryId();
-            if (subStageKey!=null) {
+            var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+            var automatic = auth instanceof ExternalPublicationAuthentication execution ? execution : null;
+            if (subStageKey!=null && automatic==null) {
                 List<Long> categoryIds=db.query("SELECT id FROM skill_category WHERE category_key=? AND status='ACTIVE'",(rs,n)->rs.getLong(1),subStageKey);
                 if (categoryIds.isEmpty()) throw bad("INVALID_SUB_STAGE","推送的二级分类已不可用");
                 categoryId=categoryIds.get(0);
@@ -196,7 +199,12 @@ public class ExternalResourceAdminService {
             var uploaded=files.upload(request.skillKey(),new ByteMultipart(raw.fileName(),raw.bytes()),"从外部资源导入",actorId,requestId);
             if (existing!=null) skills.updateExternalMetadata(request.skillKey(),request.displayName(),request.description(),resolvedCategoryId,actorId,requestId);
             Long skillId=skillRepository.findBySkillKey(request.skillKey()).orElseThrow().getId();
-            db.update("INSERT INTO external_import_record(resource_version_id,target_type,target_id,draft_version_id,action,result,operator_id) VALUES(?,'SKILL',?,?,'IMPORT_DRAFT','SUCCESS',?)",versionId,skillId,uploaded.versionId(),actorId);
+            db.update("""
+                    INSERT INTO external_import_record(resource_version_id,target_type,target_id,draft_version_id,action,
+                      result,operator_id,auto_job_id,generation) VALUES(?,'SKILL',?,?,'IMPORT_DRAFT','SUCCESS',?,?,
+                      (SELECT generation FROM external_auto_publish_job WHERE id=?))
+                    """,versionId,skillId,uploaded.versionId(),actorId,automatic==null?null:automatic.jobId(),
+                    automatic==null?null:automatic.jobId());
             return new SkillImportResult(request.skillKey(),skillId,uploaded.versionId());
         });
     }
@@ -216,8 +224,15 @@ public class ExternalResourceAdminService {
     public Map<String,String> documentContents(Long versionId) {
         versionOfType(versionId,"DOCUMENT");
         Map<String,String> result = new LinkedHashMap<>();
-        parseDocuments(versionId).forEach((path, bytes) -> result.put(path, new String(bytes, StandardCharsets.UTF_8)));
+        documentBytes(versionId).forEach((path, bytes) -> result.put(path, decodeMarkdown(bytes)));
         return result;
+    }
+
+    Map<String,byte[]> documentBytes(long versionId) { return parseDocuments(versionId); }
+
+    static String decodeMarkdown(byte[] bytes) {
+        try { return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString(); }
+        catch (java.nio.charset.CharacterCodingException ex) { throw bad("DOCUMENT_ENCODING_INVALID","Markdown 需要 UTF-8 编码"); }
     }
 
     public Readiness readiness(Long roleId) {
@@ -296,9 +311,15 @@ public class ExternalResourceAdminService {
                 ZipArchiveEntry entry=entries.nextElement();
                 if (System.nanoTime()-started>15_000_000_000L) throw bad("ZIP_PARSE_TIMEOUT","ZIP 解析超时");
                 if (++count>2000) throw bad("ZIP_FILE_COUNT_LIMIT","ZIP 文件数过多");
-                String path=entry.getName();
-                if (entry.isUnixSymlink() || path.length()>512 || path.startsWith("/") || path.contains("..") || path.contains("\\") || path.indexOf('\0')>=0 || !seen.add(path)) throw bad("ZIP_PATH_INVALID","ZIP 路径不安全");
+                String original=entry.getName();
+                if (entry.isUnixSymlink() || original.length()>512 || original.startsWith("/") || original.matches("^[A-Za-z]:.*")
+                        || original.contains("\\") || original.codePoints().anyMatch(Character::isISOControl))
+                    throw bad("ZIP_PATH_INVALID","ZIP 路径不安全");
+                var parts=java.util.Arrays.asList(original.split("/"));
+                if (parts.contains("..")) throw bad("ZIP_PATH_INVALID","ZIP 路径不安全");
+                String path=String.join("/",parts.stream().filter(part->!part.isEmpty() && !".".equals(part)).toList());
                 if (entry.isDirectory()) continue;
+                if (path.isEmpty() || !seen.add(path)) throw bad("ZIP_PATH_INVALID","ZIP 路径为空或重复");
                 ByteArrayOutputStream out=new ByteArrayOutputStream(); int n;
                 try (InputStream content=zip.getInputStream(entry)) { while ((n=content.read(buffer))!=-1) {
                     total+=n;
@@ -316,16 +337,39 @@ public class ExternalResourceAdminService {
     }
 
     private Map<String,Object> version(Long versionId) {
-        List<Map<String,Object>> rows=db.queryForList("SELECT v.*,r.resource_type FROM external_resource_version v JOIN external_resource r ON r.id=v.resource_id WHERE v.id=? AND v.storage_status='AVAILABLE'",versionId);
+        List<Map<String,Object>> rows=db.queryForList("SELECT v.* FROM external_resource_version v WHERE v.id=? AND v.storage_status='AVAILABLE'",versionId);
         if (rows.isEmpty()) throw bad("VERSION_NOT_FOUND","资源版本不存在");
         return rows.get(0);
     }
+    String sourceForRole(long role) {
+        return db.query("SELECT source_system FROM external_role WHERE id=?",(rs,n)->rs.getString(1),role)
+                .stream().findFirst().orElseThrow(()->bad("EXTERNAL_ROLE_NOT_FOUND","外部角色不存在"));
+    }
+
+    String sourceForVersion(long version) {
+        return db.query("""
+                SELECT r.source_system FROM external_resource r JOIN external_resource_version v ON v.resource_id=r.id WHERE v.id=?
+                """,(rs,n)->rs.getString(1),version).stream().findFirst().orElseThrow(()->bad("VERSION_NOT_FOUND","资源版本不存在"));
+    }
+
+    void requireCurrentVersion(long versionId,String type) {
+        var current = db.queryForList("""
+                SELECT r.current_version_id,r.resource_type FROM external_resource r
+                JOIN external_resource_version v ON v.resource_id=r.id WHERE v.id=? FOR UPDATE
+                """,versionId).stream().findFirst().orElseThrow(() -> bad("VERSION_NOT_FOUND","资源版本不存在"));
+        if (!(current.get("current_version_id") instanceof Number id) || id.longValue()!=versionId
+                || !type.equals(current.get("resource_type")))
+            throw new BusinessException("EXTERNAL_VERSION_NOT_CURRENT","只能处理当前外部资源版本",HttpStatus.CONFLICT);
+    }
+
+    void requireVersionType(Long id,String type) { versionOfType(id,type); }
+
     private Map<String,Object> versionOfType(Long id,String type) {
         Map<String,Object> row=version(id);
         if (!type.equals(row.get("resource_type"))) throw bad("RESOURCE_TYPE_MISMATCH","资源类型不匹配");
         return row;
     }
-    private BusinessException bad(String code,String message) { return new BusinessException(code,message,HttpStatus.BAD_REQUEST); }
+    private static BusinessException bad(String code,String message) { return new BusinessException(code,message,HttpStatus.BAD_REQUEST); }
     public record Download(String fileName,byte[] bytes) {}
     public record SkillPreparation(String skillKey,int fileCount,boolean exists,Long skillId,Long activeDraftVersionId) {}
     public record SkillImportRequest(String skillKey,String displayName,String description,Long categoryId,Long teamId,boolean confirmExisting,boolean reimport) {}

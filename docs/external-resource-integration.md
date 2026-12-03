@@ -1,27 +1,40 @@
-# 外部角色资源接入（V1.1）
+# 外部角色资源接入
 
-启动时设置 `INTEGRATION_EXTERNAL_API_KEYS_JSON`，值为来源平台 ID 到 API Key 的 JSON 映射，例如：
+外部平台通过 `POST /api/integration/v1/resources/push` 提交 multipart 请求，`metadata` 使用原有字段，ZIP 部件名与资源的 `fileKey` 一致。后端通过 `EXTERNAL_RESOURCE_API_KEYS_JSON` 配置来源系统和 API Key 的映射。默认每来源每分钟 60 个请求，单批 20 个资源、单 ZIP 50 MiB、整个请求 200 MiB。入口网关和 Servlet multipart 上限应与接收预算匹配。
 
-```sh
-export INTEGRATION_EXTERNAL_API_KEYS_JSON='{"platform-a":"请替换为独立生成的高强度密钥"}'
-```
+接收响应中的 `created`、`updated`、`unchanged` 和 `failed` 表示原包和任务的持久化结果。发布结果通过管理端任务和角色更新批次查看。
 
-生产环境必须只在 HTTPS 后开放 `POST /api/integration/v1/resources/push`，不要把密钥写入 Git、前端或日志。一个密钥只对应一个 `sourceSystem`。可通过 `INTEGRATION_EXTERNAL_MAX_FILE_BYTES` 调整单 ZIP 大小上限（默认 50 MiB），同时检查 Spring `spring.servlet.multipart` 的文件/请求上限；单批最多 20 个资源。默认每来源每实例每分钟最多 60 次请求，超限返回 HTTP 429 / 业务码 4290；多实例部署时还需在入口网关配置全局限流。
+| 类型 | 接收后的行为 |
+| --- | --- |
+| `SKILL` | 自动校验、构建并发布到全平台。已绑定来源沿用 Skill Key。新 Skill 无阶段字段时使用 `other.general`。 |
+| `DOCUMENT` | 校验整包结构，逐篇发布 Markdown 为全平台根 Wiki。按来源、资源 ID 和文件路径复用目标。 |
+| `RULES`、`CONTEXT` | 保存原始 ZIP，支持查询和下载。 |
+| `ASDM-TOOL` | 自动发布平台 Wiki、内层工具 ZIP 的登录下载入口及工具集分类映射。后续版本复用同一篇 Wiki，保留历史资产。 |
 
-本实现遵循《外部资源推送 API 接口文档 V1.3》：`SKILL`、`DOCUMENT` 和 `ASDM-TOOL` 均推送原始 ZIP。`ASDM-TOOL` 外层 ZIP 必须恰好包含一篇非空 Markdown 和一个非空工具 ZIP；推送成功时仅归档外层 ZIP。
+同一来源和资源 ID 可以转换类型。历史版本保留原类型、原包和已发布产物。旧代次任务由新代次取代，旧 Wiki 在脱离当前同步关系后仍可从普通 Wiki 入口访问。仅增加角色关联时复用既有任务与目标。纯重复推送不重试终态失败任务，也不触发新的结果卡。先前只接收入库且没有任务的 ASDM 在首次重推时补齐当前代次任务。
 
-管理员在“外部资源接入”选择 ASDM 工具版本并点击“导入平台 Wiki”，系统将内层工具 ZIP 存为受保护资产，创建或显式确认后更新同一篇平台 Wiki，并追加由 `ASDM_TOOL_DOWNLOAD_BASE_URL` 生成的登录下载链接。同一版本重复导入返回 `UNCHANGED`。管理员可使用“重建下载链接”修复部署地址变化后的 Wiki 链接；普通登录用户通过 `/asdm-tools/download/{assetId}` 下载内层 ZIP。
+## DOCUMENT 分类与 Skill 关联
 
-- 管理接口：`GET /api/v1/external-resource-versions/{id}/asdm-tool/status`、`POST /api/v1/external-resource-versions/{id}/asdm-tool:import-wiki`、`POST /api/v1/external-resource-versions/{id}/asdm-tool:refresh-link`。
-- 登录下载接口：`GET /api/v1/asdm-tool-assets/{assetId}` 和 `GET /api/v1/asdm-tool-assets/{assetId}/download`。只有资产对应的 Wiki 仍为活动且全平台可见时才能下载。
-- 部署时必须在后端 `.env` 设置用户可访问的前端基址 `ASDM_TOOL_DOWNLOAD_BASE_URL`（含前端部署子路径），例如 `https://example.com/yantu`；未配置会阻断导入，避免写入错误链接。
+文档发布按 ZIP 内 Markdown 的文件名依次匹配以下规则，目录名不参与匹配。
 
-外部请求仅归档 ZIP 和元数据，不解压、不导入 Skill/Wiki。管理员在“外部资源接入”中按角色发起异步批量任务：
+| 文件名 | 知识分类 | Skill 关联 |
+| --- | --- | --- |
+| 包含「技能使用文档」 | Skill 与工具 | 关联相关角色的全部全平台 Skill。等待同批接收及相关 Skill 发布。共享文档合并已启用角色的 Skill。 |
+| 包含 `CONTEXT`，大小写不敏感 | 项目上下文 | 清空关联。 |
+| 包含 `RULES`，大小写不敏感 | 规约 | 清空关联。 |
+| 其他 | 企业内部知识 | 新文档无关联，已有文档保留原关联。 |
 
-- `POST /api/v1/external-resources/roles/{id}/skills:import-all`：请求体为 `{ "resourceIds": [1, 2] }`，仅导入管理员选中的、属于当前角色且有当前版本的 Skill。使用当前版本的 ZIP，优先从 `SKILL.md` 的 `name` 获取 Skill Key；无合法 Key 的资源逐条失败。已有 Key 更新草稿和元数据，新 Key 需要推送有效 `subStageKey`。成功项自动提交 Skill 审核。
-- `POST /api/v1/external-resources/roles/{id}/wikis:import-all`：请求体为 `{ "teamId": null, "parentWikiId": null, "linkRoleSkills": true, "selections": [{ "resourceId": 7, "paths": ["guide.md"] }] }`。`teamId` 为空表示平台级 Wiki，填写团队 ID 表示团队 Wiki。先选择一个或多个文档 ZIP，再逐个选择 ZIP 中的 Markdown；每个 ZIP 至少选一篇。`parentWikiId` 可为空；启用关联时，关联该角色当前版本中已成功导入平台的 Skill。每篇 Markdown 按 `sourceSystem + resourceId + ZIP 内路径 + 目标团队` 查找活动 Wiki；存在则更新，不存在或原 Wiki 已下架则新建。新建或仅团队可见的成功项自动提交 Wiki 审核；全平台可见的成功项直接覆盖。
-- 两个接口均返回 HTTP 202 和 `jobId`。`GET /api/v1/external-import-jobs/{jobId}` 返回任务状态、逐条结果和失败原因。部分成功不会回滚其他条目；任务结束后向管理员发送站内信，通知可直达结果页。旧的同步 `documents:import` 接口不再开放。
+若相关 Skill 发布失败，「技能使用文档」条目记录失败，包内其他文档继续发布。
 
-已在全平台可见的 Wiki 被批量更新时直接覆盖当前内容，保持全平台可见。
+## 运维入口
 
-团队 Wiki 可指定同团队的活动父 Wiki。下架父 Wiki 会递归下架全部子 Wiki，并触发每篇文档的向量删除事件；归档满 180 天后由每日清理任务永久删除。历史上经浏览器手动导入、但未记录来源 `resourceId` 的 Wiki 无法安全地按名称自动认领；首次批量导入会为其创建带来源标识的新 Wiki。
+- `GET /api/v1/external-auto-publish-jobs/{id}` 查看任务、条目和执行记录。超级管理员通过 `POST /api/v1/external-auto-publish-jobs/{id}:retry` 重试最新代次的失败条目。
+- `GET /api/v1/external-role-update-batches/{id}` 查看角色批次、最终结果和飞书投递。飞书使用同角色默认 10 秒静默、30 秒最长窗口，等待本批任务终态后为每位超级管理员生成一条结果通知。
+- `GET /api/v1/external-auto-publish-compensation?sourceSystem=...` 查看历史补发候选。超级管理员通过 `POST /api/v1/external-auto-publish-compensation` 提交 `sourceSystem` 和明确的 `resourceIds`。候选查询不写数据，补发继续使用相同的发布门禁与人工修订检查。
+- ASDM 自动发布依赖 `ASDM_TOOL_DOWNLOAD_BASE_URL` 生成登录下载链接。Wiki 有人工正文修订或已归档时，任务记录冲突并保留原 Wiki。管理员可通过 `asdm-tool:refresh-link` 重建当前链接。只有对应 Wiki 活动且全平台可见时，登录用户才可下载资产。
+
+## 启用与暂停
+
+迁移前排空旧 Skill/Wiki/ASDM 批任务并停止旧版接收节点，随后执行 Flyway 迁移。自动发布默认开启，可通过 `INTEGRATION_EXTERNAL_AUTO_PUBLISH_SOURCE_SYSTEMS` 限定灰度来源。自动来源的旧 Skill/Wiki/ASDM 手工发布接口返回 `AUTO_PUBLICATION_ENABLED`。未发布存量默认保留，由管理员按来源提交补偿。
+
+设置 `INTEGRATION_EXTERNAL_AUTO_PUBLISH_WORKER_ENABLED=false` 可暂停认领任务，接收继续持久化新任务。类型转换与结果卡分别由 `INTEGRATION_EXTERNAL_TYPE_CHANGE_ENABLED` 和 `INTEGRATION_EXTERNAL_ROLE_UPDATE_CARD_ENABLED` 控制。飞书投递还依赖现有飞书事件配置和有效的管理员 Open ID。

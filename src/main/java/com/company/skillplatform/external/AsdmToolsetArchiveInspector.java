@@ -14,7 +14,7 @@ import org.apache.commons.compress.archivers.zip.ZipFile;
 import org.springframework.http.HttpStatus;
 
 /**
- * 扫描管理员导入的内层 ASDM 工具 ZIP，识别 {@code .asdm/toolsets/<toolset>/} 下一级工具集目录。
+ * 扫描准备发布的内层 ASDM 工具 ZIP，识别 {@code .asdm/toolsets/<toolset>/} 下一级工具集目录。
  * 只读取 ZIP 条目名称，不把内容解压到工作目录。
  */
 final class AsdmToolsetArchiveInspector {

@@ -149,11 +149,25 @@ public class ExternalBulkImportService {
         return Map.of("job", jobs.get(0), "items", db.queryForList("SELECT resource_id resourceId,version_id versionId,entry_path entryPath,status,target_id targetId,error_code errorCode,error_message errorMessage,created_at createdAt FROM external_import_job_item WHERE job_id=? ORDER BY id", id));
     }
 
+    @org.springframework.beans.factory.annotation.Autowired private ExternalAutoPublishQueue autoQueue;
+
     @Scheduled(fixedDelayString="${integration.external.bulk.poll-ms:3000}")
     public void poll() {
-        List<Long> pending = db.query("SELECT id FROM external_import_job WHERE status='PENDING' OR (status='RUNNING' AND heartbeat_at < DATE_SUB(NOW(3), INTERVAL 10 MINUTE)) ORDER BY id LIMIT 1", (rs,n)->rs.getLong(1));
+        var pending = db.queryForList("""
+                SELECT j.id,er.source_system FROM external_import_job j JOIN external_role er ON er.id=j.role_id
+                WHERE j.status='PENDING' OR (j.status='RUNNING' AND j.heartbeat_at<DATE_SUB(NOW(3),INTERVAL 10 MINUTE))
+                ORDER BY j.id LIMIT 1
+                """);
         if (pending.isEmpty()) return;
-        long id=pending.get(0);
+        var candidate=pending.get(0);
+        long id=((Number)candidate.get("id")).longValue();
+        if (autoQueue!=null && autoQueue.enabledFor((String)candidate.get("source_system"))) {
+            db.update("""
+                    UPDATE external_import_job SET status='FAILED',error_message='外部资源已启用自动发布',finished_at=NOW(3)
+                    WHERE id=? AND (status='PENDING' OR (status='RUNNING' AND heartbeat_at<DATE_SUB(NOW(3),INTERVAL 10 MINUTE)))
+                    """,id);
+            return;
+        }
         if (db.update("UPDATE external_import_job SET status='RUNNING',started_at=COALESCE(started_at,NOW(3)),heartbeat_at=NOW(3) WHERE id=? AND (status='PENDING' OR (status='RUNNING' AND heartbeat_at < DATE_SUB(NOW(3), INTERVAL 10 MINUTE)))",id)!=1) return;
         Map<String,Object> job=db.queryForMap("SELECT * FROM external_import_job WHERE id=?",id);
         long actor=((Number)job.get("operator_id")).longValue();
@@ -236,6 +250,7 @@ public class ExternalBulkImportService {
             if (content==null) { record(jobId,resourceId,version,path,"FAILED",null,"EXTERNAL_WIKI_PATH_INVALID","所选文档不在 ZIP 中"); continue; }
             try {
                 Long target=transactions.execute(status -> {
+                    imports.requireCurrentVersion(version,"DOCUMENT");
                     if(parentId!=null) roleWikiParents.requireEligible(roleId,teamId,parentId);
                     List<Long> skillIds=List.of();
                     Object requestedLinks=job.get("link_role_skills");

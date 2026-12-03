@@ -46,6 +46,7 @@ public class AsdmToolImportService {
     private final String baseUrl;
     private final long maxInnerBytes;
     private final long maxOuterBytes;
+    @org.springframework.beans.factory.annotation.Autowired private ExternalPublicationStorage publicationStorage;
 
     public AsdmToolImportService(JdbcTemplate db, ObjectStoragePort storage, WikiDocumentService wiki, TransactionTemplate transactions,
             ObjectMapper mapper,
@@ -75,7 +76,7 @@ public class AsdmToolImportService {
         }
         var row=rows.get(0); long id=((Number)row.get("assetId")).longValue();
         int mappingCount=db.queryForObject("SELECT COUNT(*) FROM external_asdm_command_category WHERE asset_id=? AND mapping_status='ACTIVE'",Integer.class,id);
-        return new Status(true,versionId,id,((Number)row.get("wikiId")).longValue(),"ACTIVE".equals(row.get("wikiStatus")),(String)row.get("filename"),urlFor(id),((java.sql.Timestamp)row.get("created_at")).toInstant(),((Number)row.get("wikiVersionNo")).intValue(),mappingStatus(rawHash,text(row.get("appliedHash")),mappingCount),mappingCount);
+        return new Status(true,versionId,id,((Number)row.get("wikiId")).longValue(),"ACTIVE".equals(row.get("wikiStatus")),(String)row.get("filename"),statusDownloadUrl(id),((java.sql.Timestamp)row.get("created_at")).toInstant(),((Number)row.get("wikiVersionNo")).intValue(),mappingStatus(rawHash,text(row.get("appliedHash")),mappingCount),mappingCount);
     }
 
     /** 当前版本已入库的工具集分类映射，可按管理端需要展示来源与状态。 */
@@ -91,23 +92,36 @@ public class AsdmToolImportService {
     }
 
     public ImportResult importWiki(long versionId, ImportCommand command, long actor, String requestId) {
+        return importWiki(versionId,command,actor,requestId,false);
+    }
+
+    ImportResult publishAutomatically(long versionId,long actor,String requestId) {
+        var auth=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        if (!(auth instanceof ExternalPublicationAuthentication) || !Objects.equals(actor,auth.getPrincipal()))
+            throw new org.springframework.security.access.AccessDeniedException("External automation identity required");
+        return importWiki(versionId,null,actor,requestId,true);
+    }
+
+    private ImportResult importWiki(long versionId, ImportCommand command, long actor, String requestId, boolean automatic) {
         Map<String,Object> source=source(versionId);
+        requireCurrent(source,versionId,false);
         Status prior=status(versionId);
         String rawJson=text(source.get("asdmCommandsRawJson"));
         String rawHash=text(source.get("asdmCommandsPayloadSha256"));
-        if (prior.imported() && prior.wikiActive()) {
+        if (!automatic && prior.imported() && prior.wikiActive()) {
             var currentWiki=wiki.get(prior.wikiDocumentId(),actor);
             boolean categoryNeedsFix=!"SKILL_TOOL".equals(currentWiki.knowledgeCategory());
             String appliedHash=prior.assetId()==null?null:db.queryForObject("SELECT command_mapping_applied_sha256 FROM external_asdm_tool_asset WHERE id=?",String.class,prior.assetId());
             // 同一版本重复点击：仅在工具集映射或 Wiki 分类确有变化时更新。
             if (Objects.equals(rawHash,appliedHash)) {
-                if (categoryNeedsFix) wiki.update(currentWiki.id(),new WikiDocumentService.UpdateCommand(currentWiki.title(),currentWiki.markdownContent(),currentWiki.versionNo(),null,null,false,"SKILL_TOOL"),actor,requestId);
+                if (categoryNeedsFix) transactions.executeWithoutResult(tx -> { requireCurrent(source,versionId,true); wiki.update(currentWiki.id(),new WikiDocumentService.UpdateCommand(currentWiki.title(),currentWiki.markdownContent(),currentWiki.versionNo(),null,null,false,"SKILL_TOOL"),actor,requestId); });
                 return result(categoryNeedsFix?"UPDATED":"UNCHANGED",source,prior.assetId(),prior.wikiDocumentId(),prior.toolFilename());
             }
             if (!versionIdEquals(source.get("current_version_id"),versionId)) throw error("ASDM_OLD_VERSION_NOT_CURRENT","只能导入当前外部资源版本",HttpStatus.CONFLICT);
             List<AsdmCommandSupport.ToolsetCategory> toolsets=parseToolsetCategories(rawJson);
             requireToolsetsInAsset(prior.assetId(),toolsets);
             transactions.execute(tx -> {
+                requireCurrent(source,versionId,true);
                 db.queryForObject("SELECT id FROM external_asdm_tool_asset WHERE id=? FOR UPDATE",Long.class,prior.assetId());
                 applyMappings(prior.assetId(),((Number)source.get("resource_id")).longValue(),versionId,source,toolsets,rawHash,actor);
                 if (categoryNeedsFix) wiki.update(currentWiki.id(),new WikiDocumentService.UpdateCommand(currentWiki.title(),currentWiki.markdownContent(),currentWiki.versionNo(),null,null,false,"SKILL_TOOL"),actor,requestId);
@@ -125,10 +139,7 @@ public class AsdmToolImportService {
         Long assetId=null; String objectKey=null;
         try {
             outer=Files.createTempFile("asdm-outer-", ".zip");
-            try (InputStream in=storage.get((String)source.get("object_key")); var out=Files.newOutputStream(outer)) {
-                byte[] buffer=new byte[8192]; long count=0; int n;
-                while ((n=in.read(buffer))!=-1) { count+=n; if (count>maxOuterBytes) throw error("ASDM_ARCHIVE_INVALID","ASDM 外层 ZIP 超过大小限制",HttpStatus.UNPROCESSABLE_ENTITY); out.write(buffer,0,n); }
-            }
+            copyOuter(source,outer);
             var entries=AsdmOuterArchive.inspect(outer,maxInnerBytes);
             String markdown=decode(AsdmOuterArchive.readMarkdown(outer,entries.markdownPath()));
             if (markdown.contains(BEGIN) || markdown.contains(END)) throw error("ASDM_MD_MARKER_CONFLICT","原始 Markdown 包含系统保留标记",HttpStatus.UNPROCESSABLE_ENTITY);
@@ -139,50 +150,76 @@ public class AsdmToolImportService {
                 AsdmToolsetArchiveInspector.requireToolsetsPresent(
                         AsdmToolsetArchiveInspector.inspectToolsets(inner),toolsets);
             String sha=sha256(inner); long size=Files.size(inner);
-            if (prior.imported() && !prior.wikiActive()) {
+            if (prior.imported() && (automatic || !prior.wikiActive())) {
                 assetId=prior.assetId();
             } else {
-                String candidateKey="external-resources/asdm-tool-assets/pending/"+java.util.UUID.randomUUID()+".zip";
+                String pendingKey="external-resources/asdm-tool-assets/pending/"+java.util.UUID.randomUUID()+".zip";
+                final String candidateKey;
+                if (automatic) {
+                    try (InputStream in=Files.newInputStream(inner)) {
+                        candidateKey=publicationStorage.put(pendingKey,in,size,"application/zip");
+                    }
+                } else candidateKey=pendingKey;
                 GeneratedKeyHolder holder=new GeneratedKeyHolder();
                 db.update(connection -> {
                     var ps=connection.prepareStatement("INSERT INTO external_asdm_tool_asset(resource_id,resource_version_id,inner_entry_path,filename,object_key,sha256,size_bytes,status,created_by) VALUES(?,?,?,?,?,?,?,'STAGING',?)",Statement.RETURN_GENERATED_KEYS);
                     ps.setLong(1,((Number)source.get("resource_id")).longValue()); ps.setLong(2,versionId); ps.setString(3,entries.packagePath()); ps.setString(4,entries.packageFilename()); ps.setString(5,candidateKey); ps.setString(6,sha); ps.setLong(7,size); ps.setLong(8,actor); return ps;
                 },holder);
                 assetId=holder.getKey().longValue();
-                objectKey=candidateKey;
-                try (InputStream in=Files.newInputStream(inner)) { storage.put(objectKey,in,size,"application/zip"); }
+                if (!automatic) {
+                    objectKey=candidateKey;
+                    try (InputStream in=Files.newInputStream(inner)) { storage.put(objectKey,in,size,"application/zip"); }
+                }
             }
             long finalAssetId=assetId;
-            String content=markdown.stripTrailing()+"\n\n---\n\n"+BEGIN+"\n## ASDM 工具包下载\n\n[下载 ASDM 工具包（"+escape(entries.packageFilename())+"）]("+urlFor(assetId)+")\n\n> 下载需要登录研途助手；下载文件为 ASDM 完整工具压缩包。\n"+END+"\n";
+            String content=publicationBody(markdown,entries.packageFilename(),urlFor(assetId));
             var saved=transactions.execute(tx -> {
+                requireCurrent(source,versionId,true);
                 List<Long> existing=db.query("SELECT id FROM wiki_document WHERE source_system=? AND source_resource_id=? AND source_entry_path=? AND team_id IS NULL AND status='ACTIVE' FOR UPDATE",(rs,n)->rs.getLong(1),source.get("source_system"),source.get("external_resource_id"),SOURCE_PATH);
+                if (automatic) verifyAutomaticTarget(source,existing);
                 WikiDocumentService.DocumentView document;
                 if (existing.isEmpty()) {
                     document=wiki.create(new WikiDocumentService.CreateCommand((String)source.get("name"),null,List.of(),content,null,"SKILL_TOOL"),actor,requestId);
                     wiki.markExternalSource(document.id(),(String)source.get("source_system"),(String)source.get("external_resource_id"),SOURCE_PATH);
                 } else {
-                    if (command==null || !command.confirmUpdate()) throw error("ASDM_WIKI_UPDATE_CONFIRM_REQUIRED","更新平台 Wiki 前需确认覆盖",HttpStatus.CONFLICT);
                     var current=wiki.get(existing.get(0),actor);
-                    if (command.expectedWikiVersionNo()==null || command.expectedWikiVersionNo()!=current.versionNo()) throw error("OPTIMISTIC_LOCK_CONFLICT","Wiki 版本已变化，请刷新后重试",HttpStatus.CONFLICT);
-                    document=wiki.update(current.id(),new WikiDocumentService.UpdateCommand((String)source.get("name"),content,current.versionNo(),List.of(),null,false,"SKILL_TOOL"),actor,requestId);
+                    if (automatic) {
+                        requireManagedContent(source,current);
+                    } else {
+                        if (command==null || !command.confirmUpdate()) throw error("ASDM_WIKI_UPDATE_CONFIRM_REQUIRED","更新平台 Wiki 前需确认覆盖",HttpStatus.CONFLICT);
+                        if (command.expectedWikiVersionNo()==null || command.expectedWikiVersionNo()!=current.versionNo()) throw error("OPTIMISTIC_LOCK_CONFLICT","Wiki 版本已变化，请刷新后重试",HttpStatus.CONFLICT);
+                    }
+                    boolean unchanged=automatic && content.equals(current.markdownContent());
+                    document=unchanged ? current : wiki.update(current.id(),new WikiDocumentService.UpdateCommand(
+                            automatic?current.title():(String)source.get("name"),content,current.versionNo(),automatic?null:List.of(),null,false,
+                            automatic?null:"SKILL_TOOL"),actor,requestId);
                 }
                 db.update("UPDATE external_asdm_tool_asset SET wiki_document_id=?,status='READY' WHERE id=?",document.id(),finalAssetId);
                 applyMappings(finalAssetId,((Number)source.get("resource_id")).longValue(),versionId,source,toolsets,rawHash,actor);
                 db.update("UPDATE external_asdm_tool_asset SET command_mapping_applied_sha256=?,command_mapping_applied_at=NOW(3) WHERE id=?",rawHash,finalAssetId);
                 if (rawHash!=null) db.update("INSERT INTO audit_log(time_created,time_updated,event_type,actor_user_id,target_type,target_id,request_id,result,metadata_json) VALUES(NOW(3),NOW(3),'EXTERNAL_ASDM_COMMAND_MAPPING_IMPORTED',?, 'EXTERNAL_RESOURCE_VERSION',?,?,'SUCCESS',JSON_OBJECT('count',?))",actor,versionId,requestId(requestId),toolsets.size());
-                db.update("INSERT INTO external_import_record(resource_version_id,entry_path,target_type,target_id,action,result,operator_id) VALUES(?,?,'ASDM_TOOL',?,?,'SUCCESS',?)",versionId,SOURCE_PATH,finalAssetId,existing.isEmpty()?"IMPORT":"UPDATE",actor);
+                if (automatic) saveManagedContent(source,document);
+                var auth=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+                Long jobId=automatic && auth instanceof ExternalPublicationAuthentication execution ? execution.jobId() : null;
+                db.update("""
+                        INSERT INTO external_import_record(resource_version_id,entry_path,target_type,target_id,action,result,
+                          operator_id,auto_job_id,generation) VALUES(?,?,'ASDM_TOOL',?,?,'SUCCESS',?,?,?)
+                        """,versionId,SOURCE_PATH,finalAssetId,existing.isEmpty()?"IMPORT":"UPDATE",actor,jobId,
+                        automatic?source.get("desired_generation"):null);
                 return document;
             });
             db.update("INSERT INTO audit_log(time_created,time_updated,event_type,actor_user_id,target_type,target_id,request_id,result) VALUES(NOW(3),NOW(3),?,?,?,?,?,'SUCCESS')",prior.wikiActive()?"EXTERNAL_ASDM_WIKI_UPDATED":"EXTERNAL_ASDM_IMPORTED",actor,"WIKI_DOCUMENT",saved.id(),requestId);
             return result(prior.wikiActive()?"UPDATED":"CREATED",source,assetId,saved.id(),entries.packageFilename());
         } catch (DuplicateKeyException duplicate) {
+            if (automatic) throw error("ASDM_IMPORT_IN_PROGRESS","该版本已有暂存任务，请稍后重试",HttpStatus.CONFLICT);
             Status raced=status(versionId);
             if (raced.imported()) return result("UNCHANGED",source,raced.assetId(),raced.wikiDocumentId(),raced.toolFilename());
             throw error("ASDM_IMPORT_IN_PROGRESS","该版本正在导入，请稍后重试",HttpStatus.CONFLICT);
         } catch (BusinessException ex) { throw ex; }
+        catch (org.springframework.dao.DataAccessException ex) { throw ex; }
         catch (Exception ex) { throw error("ASDM_ASSET_STORAGE_ERROR","ASDM 工具包导入失败",HttpStatus.INTERNAL_SERVER_ERROR); }
         finally {
-            if (assetId!=null) {
+            if (!automatic && assetId!=null) {
                 Integer ready=db.queryForObject("SELECT COUNT(*) FROM external_asdm_tool_asset WHERE id=? AND status='READY'",Integer.class,assetId);
                 if (ready==null || ready==0) { if (objectKey!=null) storage.delete(objectKey); db.update("DELETE FROM external_asdm_tool_asset WHERE id=? AND status='STAGING'",assetId); }
             }
@@ -192,17 +229,125 @@ public class AsdmToolImportService {
 
     public ImportResult refreshLink(long versionId, long actor, String requestId) {
         Map<String,Object> source=source(versionId);
+        requireCurrent(source,versionId,false);
         Status current=status(versionId);
         if (!current.imported() || !current.wikiActive()) throw error("ASDM_ASSET_NOT_FOUND","该版本没有可更新的 Wiki",HttpStatus.NOT_FOUND);
         var document=wiki.get(current.wikiDocumentId(),actor);
         String text=document.markdownContent();
         int begin=text.indexOf(BEGIN), end=text.indexOf(END);
         if (begin<0 || end<begin) throw error("ASDM_MD_MARKER_CONFLICT","Wiki 中缺少系统下载链接标记",HttpStatus.CONFLICT);
-        String block=BEGIN+"\n## ASDM 工具包下载\n\n[下载 ASDM 工具包（"+escape(current.toolFilename())+"）]("+urlFor(current.assetId())+")\n\n> 下载需要登录研途助手；下载文件为 ASDM 完整工具压缩包。\n"+END;
+        String block=downloadBlock(current.toolFilename(),urlFor(current.assetId()));
         String replaced=text.substring(0,begin)+block+text.substring(end+END.length());
         boolean changed=!replaced.equals(text) || !"SKILL_TOOL".equals(document.knowledgeCategory());
-        if (changed) wiki.update(document.id(),new WikiDocumentService.UpdateCommand(document.title(),replaced,document.versionNo(),null,null,false,"SKILL_TOOL"),actor,requestId);
+        if (changed) transactions.executeWithoutResult(tx -> {
+            requireCurrent(source,versionId,true);
+            var saved=wiki.update(document.id(),new WikiDocumentService.UpdateCommand(document.title(),replaced,
+                    document.versionNo(),null,null,false,"SKILL_TOOL"),actor,requestId);
+            var binding=managedBinding(source);
+            if (binding!=null && Objects.equals(binding.get("last_published_digest"),AsdmCommandSupport.sha256Hex(text))) {
+                Long revision=db.queryForObject("SELECT approved_revision_id FROM wiki_platform_snapshot WHERE document_id=?",Long.class,saved.id());
+                db.update("""
+                        UPDATE external_publish_binding SET last_published_digest=?,last_published_target_revision=?
+                        WHERE resource_id=? AND target_type='ASDM_TOOL' AND item_key=? AND target_id=?
+                        """,AsdmCommandSupport.sha256Hex(saved.markdownContent()),revision,source.get("resource_id"),SOURCE_PATH,saved.id());
+            }
+        });
         return result(changed?"UPDATED":"UNCHANGED",source,current.assetId(),document.id(),current.toolFilename());
+    }
+
+    private void verifyAutomaticTarget(Map<String,Object> source,List<Long> active) {
+        var binding=managedBinding(source);
+        if (active.size()>1 || binding!=null && !active.contains(((Number)binding.get("target_id")).longValue()))
+            throw editConflict("ASDM Wiki 来源绑定冲突或原 Wiki 已归档");
+        if (active.isEmpty() && db.queryForObject("""
+                 SELECT COUNT(*) FROM wiki_document WHERE source_system=? AND source_resource_id=?
+                   AND source_entry_path=? AND team_id IS NULL
+                 """,Integer.class,source.get("source_system"),source.get("external_resource_id"),SOURCE_PATH)>0)
+            throw editConflict("原 ASDM Wiki 已归档");
+    }
+
+    private void requireManagedContent(Map<String,Object> source,WikiDocumentService.DocumentView document) {
+        if (!document.platformVisible() || document.parentId()!=null)
+            throw editConflict("原 ASDM Wiki 的发布范围或目录已被修改");
+        var binding=managedBinding(source);
+        String body=document.markdownContent();
+        if (binding!=null) {
+            if (!AsdmCommandSupport.sha256Hex(body).equals(binding.get("last_published_digest")))
+                throw editConflict("ASDM Wiki 正文存在人工修订，请处理冲突后重试");
+        } else if (!matchesLegacyPublication(source,document)) {
+            throw editConflict("无法确认旧 ASDM Wiki 正文来自已发布工具包，请处理冲突后重试");
+        }
+    }
+
+    private boolean matchesLegacyPublication(Map<String,Object> source,WikiDocumentService.DocumentView document) {
+        String body=document.markdownContent();
+        int marker=body.lastIndexOf(BEGIN);
+        if (marker<0) return false;
+        var link=java.util.regex.Pattern.compile("\\]\\((https?://[^\\r\\n]+/asdm-tools/download/(\\d{1,18}))\\)")
+                .matcher(body.substring(marker));
+        if (!link.find()) return false;
+        var assets=db.queryForList("""
+                SELECT a.filename,v.object_key FROM external_asdm_tool_asset a JOIN external_resource_version v ON v.id=a.resource_version_id
+                WHERE a.id=? AND a.wiki_document_id=? AND a.resource_id=? AND a.status='READY'
+                """,Long.parseLong(link.group(2)),document.id(),source.get("resource_id"));
+        if (assets.isEmpty()) return false;
+        var asset=assets.get(0);
+        Path raw=null;
+        try {
+            raw=Files.createTempFile("asdm-previous-",".zip");
+            copyOuter(asset,raw);
+            var entries=AsdmOuterArchive.inspect(raw,maxInnerBytes);
+            String previous=decode(AsdmOuterArchive.readMarkdown(raw,entries.markdownPath()));
+            return body.equals(publicationBody(previous,(String)asset.get("filename"),link.group(1)));
+        } catch (java.io.IOException ex) {
+            throw error("ASDM_ASSET_STORAGE_ERROR","读取历史 ASDM 原包失败",HttpStatus.INTERNAL_SERVER_ERROR);
+        } finally {
+            if (raw!=null) try { Files.deleteIfExists(raw); } catch (java.io.IOException ignored) {}
+        }
+    }
+
+    private Map<String,Object> managedBinding(Map<String,Object> source) {
+        return db.queryForList("""
+                SELECT target_id,last_published_digest FROM external_publish_binding
+                WHERE resource_id=? AND target_type='ASDM_TOOL' AND item_key=?
+                """,source.get("resource_id"),SOURCE_PATH).stream().findFirst().orElse(null);
+    }
+
+    private void saveManagedContent(Map<String,Object> source,WikiDocumentService.DocumentView document) {
+        Long revision=db.queryForObject("SELECT approved_revision_id FROM wiki_platform_snapshot WHERE document_id=?",Long.class,document.id());
+        String hash=AsdmCommandSupport.sha256Hex(document.markdownContent());
+        if (managedBinding(source)==null) db.update("""
+                INSERT INTO external_publish_binding(resource_id,target_type,item_key,target_id,last_success_generation,
+                  last_published_digest,last_published_target_revision,sync_status) VALUES(?,'ASDM_TOOL',?,?,?,?,?,'CURRENT')
+                """,source.get("resource_id"),SOURCE_PATH,document.id(),source.get("desired_generation"),hash,revision);
+        else db.update("""
+                UPDATE external_publish_binding SET last_success_generation=?,last_published_digest=?,
+                  last_published_target_revision=?,sync_status='CURRENT' WHERE resource_id=?
+                  AND target_type='ASDM_TOOL' AND item_key=? AND target_id=?
+                """,source.get("desired_generation"),hash,revision,source.get("resource_id"),SOURCE_PATH,document.id());
+    }
+
+    private void copyOuter(Map<String,Object> source,Path target) throws java.io.IOException {
+        try (InputStream in=storage.get((String)source.get("object_key")); var out=Files.newOutputStream(target)) {
+            byte[] buffer=new byte[8192]; long count=0; int n;
+            while ((n=in.read(buffer))!=-1) {
+                count+=n;
+                if (count>maxOuterBytes) throw error("ASDM_ARCHIVE_INVALID","ASDM 外层 ZIP 超过大小限制",HttpStatus.UNPROCESSABLE_ENTITY);
+                out.write(buffer,0,n);
+            }
+        }
+    }
+
+    private static String publicationBody(String markdown,String filename,String url) {
+        return markdown.stripTrailing()+"\n\n---\n\n"+downloadBlock(filename,url)+"\n";
+    }
+
+    private static String downloadBlock(String filename,String url) {
+        return BEGIN+"\n## ASDM 工具包下载\n\n[下载 ASDM 工具包（"+escape(filename)+"）]("+url+")\n\n> 下载需要登录研途助手；下载文件为 ASDM 完整工具压缩包。\n"+END;
+    }
+
+    private static BusinessException editConflict(String message) {
+        return error("EXTERNAL_TARGET_EDIT_CONFLICT",message,HttpStatus.CONFLICT);
     }
 
     public Map<String,Object> asset(long id) {
@@ -219,8 +364,16 @@ public class AsdmToolImportService {
             db.update("DELETE FROM external_asdm_tool_asset WHERE id=? AND status='STAGING'",row.get("id"));
         }
     }
+    private void requireCurrent(Map<String,Object> source,long versionId,boolean lock) {
+        var current=db.queryForMap("SELECT resource_type,current_version_id,desired_generation FROM external_resource WHERE id=?"
+                +(lock?" FOR UPDATE":""),source.get("resource_id"));
+        if (!"ASDM-TOOL".equals(current.get("resource_type")) || !versionIdEquals(current.get("current_version_id"),versionId)
+                || !Objects.equals(current.get("desired_generation"),source.get("desired_generation")))
+            throw error("ASDM_OLD_VERSION_NOT_CURRENT","只能处理当前外部资源版本，请刷新",HttpStatus.CONFLICT);
+    }
+
     private Map<String,Object> source(long id) {
-        List<Map<String,Object>> rows=db.queryForList("SELECT v.id,v.resource_id,v.object_key,v.storage_status,v.asdm_commands_raw_json AS asdmCommandsRawJson,v.asdm_commands_payload_sha256 AS asdmCommandsPayloadSha256,r.current_version_id,r.source_system,r.external_resource_id,r.name,r.resource_type FROM external_resource_version v JOIN external_resource r ON r.id=v.resource_id WHERE v.id=?",id);
+        List<Map<String,Object>> rows=db.queryForList("SELECT v.id,v.resource_id,v.object_key,v.storage_status,v.asdm_commands_raw_json AS asdmCommandsRawJson,v.asdm_commands_payload_sha256 AS asdmCommandsPayloadSha256,r.current_version_id,r.desired_generation,r.source_system,r.external_resource_id,r.name,v.resource_type FROM external_resource_version v JOIN external_resource r ON r.id=v.resource_id WHERE v.id=?",id);
         if (rows.isEmpty()) throw error("EXTERNAL_VERSION_NOT_FOUND","外部资源版本不存在",HttpStatus.NOT_FOUND);
         if (!"AVAILABLE".equals(rows.get(0).get("storage_status"))) throw error("EXTERNAL_VERSION_NOT_FOUND","外部资源版本不可读",HttpStatus.NOT_FOUND);
         if (!"ASDM-TOOL".equals(rows.get(0).get("resource_type"))) throw error("ASDM_RESOURCE_TYPE_MISMATCH","资源不是 ASDM-TOOL",HttpStatus.BAD_REQUEST);
@@ -230,6 +383,10 @@ public class AsdmToolImportService {
         long size=db.queryForObject("SELECT size_bytes FROM external_asdm_tool_asset WHERE id=?",Long.class,assetId);
         Status current=status(((Number)source.get("id")).longValue());
         return new ImportResult(status,((Number)source.get("id")).longValue(),assetId,wikiId,(String)source.get("name"),filename,size,urlFor(assetId),"/wiki?documentId="+wikiId,current.commandMappingStatus(),current.commandMappingCount());
+    }
+    private String statusDownloadUrl(long assetId) {
+        try { return urlFor(assetId); }
+        catch (BusinessException ex) { return null; }
     }
     public String urlFor(long assetId) { return validatedBaseUrl()+"/asdm-tools/download/"+assetId; }
     private String validatedBaseUrl() {
@@ -309,6 +466,7 @@ public class AsdmToolImportService {
             db.update("UPDATE external_asdm_command_category SET resource_version_id=? WHERE asset_id=?",versionId,assetId);
             return toolsets.size();
         } catch (BusinessException ex) { throw ex; }
+        catch (org.springframework.dao.DataAccessException ex) { throw ex; }
         catch (Exception ex) { throw error("ASDM_TOOLSET_MAPPING_IMPORT_FAILED","工具集分类映射写入失败",HttpStatus.INTERNAL_SERVER_ERROR); }
     }
 

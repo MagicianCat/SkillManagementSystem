@@ -310,7 +310,7 @@ public class AgentRetrievalDiscovery {
             }
             catalog &= "CATALOG".equals(p.strategy());
             String category=p.category();
-            if(category!=null&&(!Set.of("PROJECT_CONTEXT","FDE_WIKI","INTERNAL_KNOWLEDGE","SKILL_TOOL","OTHER").contains(category)
+            if(category!=null&&(!Set.of("PROJECT_CONTEXT","FDE_WIKI","INTERNAL_KNOWLEDGE","SKILL_TOOL","RULES","OTHER").contains(category)
                     ||!literal(question,p.categoryEvidence())))throw RetrievalScopeGuard.denied();
             var prior=p.referenceId()==null?null:prior(run,p,question);
             if("SKILL_READ".equals(p.resourceKind())&&(prior==null||!"SKILL".equals(prior.kind())))
@@ -434,7 +434,7 @@ public class AgentRetrievalDiscovery {
                 ||p.referenceId()!=null||p.candidateRef()!=null)
             throw nonRoleError("NON_ROLE_SCOPE_INVALID",p.taskId(),"使用 CATEGORY、CATEGORY_PREFER 或 KNOWLEDGE");
         if(!"KNOWLEDGE".equals(kind)){
-            if(p.category()==null||!Set.of("FDE_WIKI","INTERNAL_KNOWLEDGE","PROJECT_CONTEXT","SKILL_TOOL","OTHER").contains(p.category())
+            if(p.category()==null||!Set.of("FDE_WIKI","INTERNAL_KNOWLEDGE","PROJECT_CONTEXT","SKILL_TOOL","RULES","OTHER").contains(p.category())
                     ||!literal(question,p.categoryEvidence()))
                 throw nonRoleError("NON_ROLE_CATEGORY_REQUIRED",p.taskId(),"提供分类及本轮原文证据");
             if("FDE_WIKI".equals(p.category())&&(!"CATEGORY".equals(kind)||!namesCategory(p.category(),p.categoryEvidence())))
@@ -528,6 +528,7 @@ public class AgentRetrievalDiscovery {
         String text=RoleNameMatcher.normalize(evidence);
         return switch(category){
             case "PROJECT_CONTEXT" -> text.contains("上下文")||text.contains("项目背景");
+            case "RULES" -> text.contains("规约");
             case "INTERNAL_KNOWLEDGE" -> text.contains("内部知识")||text.contains("企业知识");
             case "FDE_WIKI" -> text.contains("fde");
             case "SKILL_TOOL" -> text.contains("skill 与工具")||text.contains("技能与工具");

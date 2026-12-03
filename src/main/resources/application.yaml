@@ -39,7 +39,7 @@ spring:
   servlet:
     multipart:
       max-file-size: ${UPLOAD_MAX_ARCHIVE_SIZE:50MB}
-      max-request-size: ${UPLOAD_MAX_REQUEST_SIZE:55MB}
+      max-request-size: ${UPLOAD_MAX_REQUEST_SIZE:205MB}
 
 server:
   port: ${SERVER_PORT:8080}
@@ -47,6 +47,21 @@ server:
 
 integration:
   external:
+    auto-publish:
+      enabled: ${INTEGRATION_EXTERNAL_AUTO_PUBLISH_ENABLED:true}
+      worker-enabled: ${INTEGRATION_EXTERNAL_AUTO_PUBLISH_WORKER_ENABLED:true}
+      source-systems: ${INTEGRATION_EXTERNAL_AUTO_PUBLISH_SOURCE_SYSTEMS:}
+      skill-concurrency: ${INTEGRATION_EXTERNAL_AUTO_PUBLISH_SKILL_CONCURRENCY:2}
+      wiki-concurrency: ${INTEGRATION_EXTERNAL_AUTO_PUBLISH_WIKI_CONCURRENCY:4}
+      source-concurrency: ${INTEGRATION_EXTERNAL_AUTO_PUBLISH_SOURCE_CONCURRENCY:2}
+      queue-high-watermark: ${INTEGRATION_EXTERNAL_AUTO_PUBLISH_QUEUE_HIGH_WATERMARK:5000}
+      source-high-watermark: ${INTEGRATION_EXTERNAL_AUTO_PUBLISH_SOURCE_HIGH_WATERMARK:1000}
+    type-change:
+      enabled: ${INTEGRATION_EXTERNAL_TYPE_CHANGE_ENABLED:true}
+    role-update-card:
+      enabled: ${INTEGRATION_EXTERNAL_ROLE_UPDATE_CARD_ENABLED:true}
+      quiet-seconds: ${INTEGRATION_EXTERNAL_ROLE_UPDATE_CARD_QUIET_SECONDS:10}
+      max-window-seconds: ${INTEGRATION_EXTERNAL_ROLE_UPDATE_CARD_MAX_WINDOW_SECONDS:30}
     role-card:
       enabled: ${INTEGRATION_EXTERNAL_ROLE_CARD_ENABLED:false}
       poll-ms: ${INTEGRATION_EXTERNAL_ROLE_CARD_POLL_MS:5000}

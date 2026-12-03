@@ -18,6 +18,8 @@ public class SkillFileService {
     private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(SkillFileService.class);
     private static final Set<String> EDITABLE=Set.of("md","yaml","yml","json","txt","java","xml","properties","ps1","sh","js","ts","py");
     private final SkillService skills; private final SkillFileIndexRepository indexes; private final SkillSourceRevisionRepository revisions; private final IamUserRepository users; private final SkillOwnerRepository owners; private final ZipSecurityValidator validator; private final StandardConfigService configs; private final ObjectStoragePort storage; private final Map<Long,Map<String,byte[]>> workspaces=new java.util.concurrent.ConcurrentHashMap<>();
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.company.skillplatform.external.ExternalPublicationStorage externalStorage;
     public SkillFileService(SkillService skills,SkillFileIndexRepository indexes,SkillSourceRevisionRepository revisions,IamUserRepository users,SkillOwnerRepository owners,ZipSecurityValidator validator,StandardConfigService configs,ObjectStoragePort storage){this.skills=skills;this.indexes=indexes;this.revisions=revisions;this.users=users;this.owners=owners;this.validator=validator;this.configs=configs;this.storage=storage;}
     @PreAuthorize("hasAuthority('skill:upload')") @Transactional
     public UploadView upload(String key,MultipartFile multipart,String changeLog,Long actorId,String requestId){
@@ -27,7 +29,8 @@ public class SkillFileService {
         IamUserEntity actor=users.findById(actorId).orElseThrow(); if(version.getSourceRevision()==0&&version.getChangeType()==com.company.skillplatform.version.domain.ChangeType.INITIAL)version.markSourceChanged(changeLog,actor);else version.markUploaded(changeLog,actor);skills.ensureCandidateVersion(version);
         Map<String,byte[]> generated=configs.generated(key); Map<String,byte[]> files=new LinkedHashMap<>(archive.files()); generated.forEach(files::putIfAbsent);
         workspaces.put(version.getId(),new LinkedHashMap<>(files));
-        byte[] source=serialize(files); String digest=sha256(source); String objectKey="skills/"+key+"/revisions/"+version.getSourceRevision()+"/source.zip"; storage.put(objectKey,new ByteArrayInputStream(source),source.length,"application/zip");
+        byte[] source=serialize(files); String digest=sha256(source); String objectKey="skills/"+key+"/revisions/"+version.getSourceRevision()+"/source.zip"; if (externalStorage==null) storage.put(objectKey,new ByteArrayInputStream(source),source.length,"application/zip");
+        else objectKey=externalStorage.put(objectKey,new ByteArrayInputStream(source),source.length,"application/zip");
         version.storeSource(objectKey,digest,source.length,Map.of("storageStatus","READY","fileCount",files.size()));
         SkillSourceRevisionEntity revision=revisions.save(new SkillSourceRevisionEntity(version,version.getSourceRevision(),changeLog,actor));revision.complete(objectKey,digest,source.length);
         indexes.deleteByVersionId(version.getId()); List<SkillFileIndexEntity> rows=files.entrySet().stream().map(e->new SkillFileIndexEntity(version,version.getSourceRevision(),e.getKey(),type(e.getKey()),media(e.getKey()),e.getValue().length,editable(e.getKey()),generated.containsKey(e.getKey())?"GENERATED":"UPLOADED")).toList(); indexes.saveAll(rows);

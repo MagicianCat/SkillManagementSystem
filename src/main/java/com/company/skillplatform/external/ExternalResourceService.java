@@ -18,7 +18,6 @@ import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -39,15 +38,33 @@ public class ExternalResourceService {
     @org.springframework.beans.factory.annotation.Autowired
     private com.company.skillplatform.knowledge.application.KnowledgeRoleMetadataSync roleMetadataSync;
     private ExternalRoleCardOutbox cards;
+    private ExternalAutoPublishQueue autoQueue;
+    private ExternalRoleUpdateBatches batches;
+    @org.springframework.beans.factory.annotation.Autowired
+    void setAutomation(ExternalAutoPublishQueue queue, ExternalRoleUpdateBatches updates) {
+        this.autoQueue = queue;
+        this.batches = updates;
+    }
     @org.springframework.beans.factory.annotation.Autowired public void setCards(ExternalRoleCardOutbox value) { cards=value; }
 
     @org.springframework.beans.factory.annotation.Autowired
-    public ExternalResourceService(JdbcTemplate db, TransactionTemplate transactions, ObjectStoragePort storage,
-            DevelopmentStageCatalogService stages, ObjectMapper mapper,
+    public ExternalResourceService(JdbcTemplate db, org.springframework.transaction.PlatformTransactionManager manager,
+            ObjectStoragePort storage, DevelopmentStageCatalogService stages, ObjectMapper mapper,
             @Value("${integration.external.max-file-bytes:52428800}") long maxBytes,
             @Value("${integration.external.asdm-tool.max-inner-zip-bytes:52428800}") long maxInnerBytes) {
-        this.db = db; this.transactions = transactions; this.storage = storage; this.stages = stages; this.mapper = mapper;
-        this.maxBytes = maxBytes; this.maxInnerBytes = maxInnerBytes;
+        this(db, new TransactionTemplate(manager), storage, stages, mapper, maxBytes, maxInnerBytes);
+        this.transactions.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+    }
+
+    private ExternalResourceService(JdbcTemplate db, TransactionTemplate transactions, ObjectStoragePort storage,
+            DevelopmentStageCatalogService stages, ObjectMapper mapper, long maxBytes, long maxInnerBytes) {
+        this.db = db;
+        this.transactions = transactions;
+        this.storage = storage;
+        this.stages = stages;
+        this.mapper = mapper;
+        this.maxBytes = maxBytes;
+        this.maxInnerBytes = maxInnerBytes;
     }
     ExternalResourceService(JdbcTemplate db, TransactionTemplate transactions, ObjectStoragePort storage,
             DevelopmentStageCatalogService stages, long maxBytes) {
@@ -60,16 +77,20 @@ public class ExternalResourceService {
         List<Success> successes = new ArrayList<>();
         // Role state is committed independently from resource processing, so partial resource
         // failures (or a state-only request with resources=[]) cannot roll it back.
-        boolean roleChanged = roleMetadataSync == null ? persistRole(request) : Boolean.TRUE.equals(transactions.execute(status -> {
+        RoleReceipt role = roleMetadataSync == null ? new RoleReceipt(persistRole(request),null) : transactions.execute(status -> {
             boolean changed = persistRole(request);
             if (changed) roleMetadataSync.enqueueForRole(request.sourceSystem(), request.role().roleId());
-            return changed;
-        }));
-        for (ResourceInput input : request.resources()) {
+            Long batchRequest = batches != null && autoQueue.enabledFor(request.sourceSystem()) ? batches.admit(request,requestId,changed) : null;
+            return new RoleReceipt(changed,batchRequest);
+        });
+        Long batchRequest = role.batchRequest();
+        for (int index = 0; index < request.resources().size(); index++) {
+            ResourceInput input = request.resources().get(index);
+            if (batchRequest != null) batches.keepRequest(batchRequest);
             String resourceId = input == null ? null : input.resourceId();
             String fileKey = input == null ? null : input.fileKey();
             try {
-                Receipt receipt = receive(request, input, files == null ? null : files.getFirst(fileKey), requestId);
+                Receipt receipt = receive(request, input, files == null ? null : files.getFirst(fileKey), requestId, batchRequest, index);
                 switch (receipt.status()) {
                     case "CREATED" -> created++;
                     case "UPDATED" -> updated++;
@@ -78,23 +99,36 @@ public class ExternalResourceService {
                 successes.add(new Success(resourceId, receipt.versionId(), receipt.status()));
             } catch (ResourceFailure ex) {
                 failures.add(new Failure(resourceId, fileKey, ex.code, ex.getMessage()));
+                recordFailure(batchRequest, index, ex.code, ex.getMessage());
             } catch (Exception ex) {
                 log.error("event=external.resource.push.failed requestId={} source={} resourceId={}", requestId, request.sourceSystem(), resourceId, ex);
                 failures.add(new Failure(resourceId, fileKey, "STORAGE_ERROR", "资源保存失败，请重试"));
+                recordFailure(batchRequest, index, "STORAGE_ERROR", "资源保存失败，请重试");
             }
         }
         PushResult result=new PushResult(request.resources().size(), created, updated, unchanged, failures.size(), failures, successes, requestId);
-        if(cards!=null && (roleChanged || created>0 || updated>0)) {
+        if (batchRequest != null) {
+            try { batches.completeRequest(batchRequest); }
+            catch (RuntimeException ex) { log.error("event=external.receive.complete_failed requestRow={}",batchRequest,ex); }
+        }
+        if(cards!=null && (autoQueue == null || !autoQueue.enabledFor(request.sourceSystem())) && (role.changed() || created>0 || updated>0)) {
             try { cards.capture(request,result); }
             catch(RuntimeException ex) { log.error("event=external.role.card.capture_failed requestId={}",requestId,ex); }
         }
         return result;
     }
 
-    private Receipt receive(PushRequest request, ResourceInput input, MultipartFile file, String requestId) throws Exception {
+    private void recordFailure(Long batchRequest, int ordinal, String code, String message) {
+        if (batchRequest == null) return;
+        try { batches.failed(batchRequest, ordinal, code, message); }
+        catch (RuntimeException ex) { log.error("event=external.receive.failure_audit_failed requestRow={} ordinal={}", batchRequest, ordinal, ex); }
+    }
+
+    private Receipt receive(PushRequest request, ResourceInput input, MultipartFile file, String requestId,
+            Long batchRequest, int ordinal) throws Exception {
         String resourceType = normalizeResourceType(input == null ? null : input.resourceType());
         if (input == null || blank(input.resourceId()) || blank(input.resourceName()) || blank(input.fileKey())
-                || !("SKILL".equals(resourceType) || "DOCUMENT".equals(resourceType) || "ASDM-TOOL".equals(resourceType))
+                || resourceType == null || !List.of("SKILL","DOCUMENT","ASDM-TOOL","RULES","CONTEXT").contains(resourceType)
                 || input.resourceId().length() > 255 || input.resourceName().length() > 512 || input.fileKey().length() > 128
                 || (input.description() != null && input.description().length() > 10000)
                 || (input.version() != null && input.version().length() > 128)) {
@@ -169,7 +203,7 @@ public class ExternalResourceService {
                 final String persistedCommandHash = commandHash;
                 final int persistedCommandCount = commandCount;
                 return transactions.execute(status -> persist(request, input, resourceType, safeFilename, size, sha, objectKey, stage,
-                        persistedCommandJson, persistedCommandHash, persistedCommandCount, requestId));
+                        persistedCommandJson, persistedCommandHash, persistedCommandCount, requestId, batchRequest, ordinal));
             } finally {
                 // An unchanged or rejected upload never becomes an orphan; a failed DB transaction is compensated.
                 try {
@@ -183,25 +217,43 @@ public class ExternalResourceService {
 
     private Receipt persist(PushRequest request, ResourceInput input, String resourceType, String filename, long size, String sha,
             String objectKey, DevelopmentStageCatalogService.ResolvedStage stage, String commandJson, String commandHash,
-            int commandCount, String requestId) {
+            int commandCount, String requestId, Long batchRequest, int ordinal) {
         Long roleId = db.queryForObject("SELECT id FROM external_role WHERE source_system=? AND external_role_id=?", Long.class, request.sourceSystem(), request.role().roleId());
-        List<Map<String,Object>> existing = db.queryForList("SELECT id,resource_type,current_version_id,development_stage,sub_stage_key,name,description FROM external_resource WHERE source_system=? AND external_resource_id=? FOR UPDATE", request.sourceSystem(), input.resourceId());
-        boolean isNew = existing.isEmpty();
-        boolean metadataChanged=!isNew && (!java.util.Objects.equals(existing.get(0).get("name"),input.resourceName()) ||
-                !java.util.Objects.equals(existing.get(0).get("description"),input.description()));
+        db.update("""
+                INSERT INTO external_resource(source_system,external_resource_id,resource_type,name)
+                VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE id=id
+                """, request.sourceSystem(), input.resourceId(), resourceType, input.resourceName());
+        Map<String,Object> current = db.queryForMap("""
+                SELECT id,resource_type,current_version_id,development_stage,sub_stage_key,name,description
+                FROM external_resource WHERE source_system=? AND external_resource_id=? FOR UPDATE
+                """, request.sourceSystem(), input.resourceId());
+        long resourceId = ((Number)current.get("id")).longValue();
+        boolean isNew = current.get("current_version_id") == null;
+        String previousType = (String)current.get("resource_type");
+        boolean typeChanged = !previousType.equals(resourceType);
+        if (typeChanged && autoQueue != null && !autoQueue.typeChangeEnabled())
+            throw new ResourceFailure("RESOURCE_TYPE_CONFLICT", "当前部署暂未开放资源类型变更");
+        boolean metadataChanged = !java.util.Objects.equals(current.get("name"),input.resourceName())
+                || !java.util.Objects.equals(current.get("description"),input.description());
+        List<Map<String,Object>> versions = db.queryForList("""
+                SELECT id,sha256,external_version,development_stage,sub_stage_key,asdm_commands_payload_sha256
+                FROM external_resource_version WHERE resource_id=? AND resource_type=? ORDER BY id DESC
+                """, resourceId, resourceType);
         DevelopmentStageCatalogService.ResolvedStage effectiveStage = stage;
-        if ("SKILL".equals(resourceType) && effectiveStage.developmentStage() == null && effectiveStage.subStageKey() == null && !isNew) {
-            Map<String,Object> previous = existing.get(0);
-            effectiveStage = new DevelopmentStageCatalogService.ResolvedStage(
-                    (String) previous.get("development_stage"), (String) previous.get("sub_stage_key"));
+        if ("SKILL".equals(resourceType) && stage.developmentStage() == null && stage.subStageKey() == null && !isNew) {
+            List<Map<String,Object>> previousSkillStage = typeChanged ? versions.stream()
+                    .filter(version -> version.get("sub_stage_key") != null).limit(1).toList() : List.of(current);
+            if (!previousSkillStage.isEmpty()) {
+                var previous = previousSkillStage.get(0);
+                effectiveStage = new DevelopmentStageCatalogService.ResolvedStage(
+                        (String)previous.get("development_stage"), (String)previous.get("sub_stage_key"));
+            }
         }
-        if (isNew) db.update("INSERT INTO external_resource(source_system,external_resource_id,resource_type,name,description,development_stage,sub_stage_key) VALUES(?,?,?,?,?,?,?)", request.sourceSystem(), input.resourceId(), resourceType, input.resourceName(), input.description(), effectiveStage.developmentStage(), effectiveStage.subStageKey());
-        else if (!resourceType.equals(existing.get(0).get("resource_type"))) throw new ResourceFailure("RESOURCE_TYPE_CONFLICT", "相同资源 ID 的类型不可改变");
-        Long resourceId = db.queryForObject("SELECT id FROM external_resource WHERE source_system=? AND external_resource_id=?", Long.class, request.sourceSystem(), input.resourceId());
-        boolean linkChanged=db.update("INSERT IGNORE INTO external_role_resource(role_id,resource_id) VALUES(?,?)", roleId, resourceId)>0;
-        if (linkChanged && roleMetadataSync != null && !"SKILL".equals(resourceType)) roleMetadataSync.enqueueForResource(resourceId);
-        db.update("UPDATE external_resource SET name=?,description=?,development_stage=?,sub_stage_key=? WHERE id=?", input.resourceName(), input.description(), effectiveStage.developmentStage(), effectiveStage.subStageKey(), resourceId);
-        List<Map<String,Object>> versions = db.queryForList("SELECT id,sha256,external_version,development_stage,sub_stage_key,asdm_commands_payload_sha256 FROM external_resource_version WHERE resource_id=? ORDER BY id DESC", resourceId);
+        for (var version : versions) {
+            if (!blank(input.version()) && input.version().equals(version.get("external_version")) && !sha.equals(version.get("sha256")))
+                throw new ResourceFailure("VERSION_CONTENT_CONFLICT", "同一版本号对应不同文件内容");
+        }
+        boolean linkChanged = db.update("INSERT IGNORE INTO external_role_resource(role_id,resource_id) VALUES(?,?)", roleId, resourceId)>0;
         for (Map<String,Object> version : versions) {
             if (sha.equals(version.get("sha256"))) {
                 Long existingVersionId = ((Number)version.get("id")).longValue();
@@ -230,15 +282,57 @@ public class ExternalResourceService {
                             existingVersionId, requestId == null || requestId.isBlank() ? "external-integration" : requestId,
                             previousHash, commandHash, commandCount);
                 }
-                return new Receipt(sameMetadata && !commandsChanged && !metadataChanged && !linkChanged ? "UNCHANGED" : "UPDATED", existingVersionId);
+                boolean changed = typeChanged || !existingVersionId.equals(current.get("current_version_id"))
+                        || !sameMetadata || commandsChanged || metadataChanged;
+                return accept(request, input, resourceType, previousType, effectiveStage, sha, resourceId, roleId,
+                        existingVersionId, isNew, changed, linkChanged, requestId, batchRequest, ordinal);
             }
-            if (!blank(input.version()) && input.version().equals(version.get("external_version")))
-                throw new ResourceFailure("VERSION_CONTENT_CONFLICT", "同一版本号对应不同文件内容");
         }
-        db.update("INSERT INTO external_resource_version(resource_id,external_version,file_name,size_bytes,sha256,object_key,storage_status,development_stage,sub_stage_key,asdm_commands_raw_json,asdm_commands_payload_sha256) VALUES(?,?,?,?,?,?,'AVAILABLE',?,?,?,?)", resourceId, input.version(), filename, size, sha, objectKey, effectiveStage.developmentStage(), effectiveStage.subStageKey(), commandJson, commandHash);
+        db.update("""
+                INSERT INTO external_resource_version(resource_id,resource_type,external_version,file_name,size_bytes,
+                  sha256,object_key,storage_status,development_stage,sub_stage_key,asdm_commands_raw_json,asdm_commands_payload_sha256)
+                VALUES(?,?,?,?,?,?,?,'AVAILABLE',?,?,?,?)
+                """, resourceId, resourceType, input.version(), filename, size, sha, objectKey,
+                effectiveStage.developmentStage(), effectiveStage.subStageKey(), commandJson, commandHash);
         Long versionId = db.queryForObject("SELECT id FROM external_resource_version WHERE object_key=?", Long.class, objectKey);
-        db.update("UPDATE external_resource SET current_version_id=? WHERE id=?", versionId, resourceId);
-        return new Receipt(isNew ? "CREATED" : "UPDATED", versionId);
+        return accept(request, input, resourceType, previousType, effectiveStage, sha, resourceId, roleId,
+                versionId, isNew, true, linkChanged, requestId, batchRequest, ordinal);
+    }
+
+    private Receipt accept(PushRequest request, ResourceInput input, String type, String previousType,
+            DevelopmentStageCatalogService.ResolvedStage stage, String hash, long resourceId, long roleId,
+            long versionId, boolean isNew, boolean changed, boolean linkChanged, String requestId, Long batchRequest, int ordinal) {
+        Long jobId = null;
+        // Each shared Wiki uses the Skills of its linked roles, so adding a role changes its publication inputs.
+        changed = changed || linkChanged && "DOCUMENT".equals(type) && autoQueue!=null
+                && autoQueue.enabledFor(request.sourceSystem());
+        boolean queueExisting = !changed && "ASDM-TOOL".equals(type) && autoQueue!=null
+                && autoQueue.enabledFor(request.sourceSystem()) && autoQueue.currentJob(resourceId)==null;
+        if (changed) {
+            db.update("""
+                    UPDATE external_resource SET resource_type=?,current_version_id=?,name=?,description=?,
+                      development_stage=?,sub_stage_key=?,desired_generation=desired_generation+1 WHERE id=?
+                    """, type, versionId, input.resourceName(), input.description(), stage.developmentStage(), stage.subStageKey(), resourceId);
+            if (!type.equals(previousType))
+                db.update("UPDATE external_publish_binding SET sync_status='HISTORICAL' WHERE resource_id=?", resourceId);
+        }
+        if ((changed || queueExisting) && autoQueue != null) {
+            try {
+                jobId = autoQueue.changed(resourceId, versionId, roleId, requestId, request.sourceSystem(),
+                        input, type, stage, hash);
+            } catch (ExternalAutoPublishQueue.QueueFull ex) {
+                throw new ResourceFailure("PUBLISH_QUEUE_FULL", "自动发布队列繁忙，请稍后重试");
+            }
+        } else if (linkChanged && autoQueue != null) {
+            jobId = autoQueue.currentJob(resourceId);
+        }
+        if ((linkChanged || !type.equals(previousType)) && roleMetadataSync != null)
+            roleMetadataSync.enqueueForResource(resourceId);
+        String result = isNew ? "CREATED" : changed || linkChanged ? "UPDATED" : "UNCHANGED";
+        if (batchRequest != null)
+            batches.received(batchRequest, ordinal, queueExisting && !linkChanged ? "COMPENSATE" : result,
+                    type, previousType, versionId, jobId);
+        return new Receipt(result, versionId);
     }
 
     private boolean persistRole(PushRequest request) {
@@ -275,6 +369,7 @@ public class ExternalResourceService {
             } catch (Exception ex) { log.warn("event=external.resource.orphan.cleanup_failed key={}",objectKey,ex); }
         }
     }
+    private record RoleReceipt(boolean changed, Long batchRequest) {}
     private record Receipt(String status, Long versionId) {}
     public record RoleInput(String roleId, String roleName, String status) {}
     public static final class ResourceInput {

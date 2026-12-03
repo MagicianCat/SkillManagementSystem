@@ -49,6 +49,22 @@ class ExternalRoleCardFactoryTest {
         assertThat(card.toString()).contains("更新 1","未变化 1","更新：发布核对 Skill","未变化：总纲文档","1.0.2","1.0.1");
     }
 
+    @Test void resultCardSummarizesFailureAndStoredResourcesWithoutActions() {
+        String summary="""
+                {"total":2,"failures":1,"outcome":"PARTIAL","roleChanged":false,"remaining":0,
+                 "counts":{"DOCUMENT":1,"RULES":1},"details":[
+                   {"type":"DOCUMENT","name":"项目概览","receiveStatus":"CREATED","publishStatus":"PARTIAL",
+                    "successCount":1,"failureCount":1,"failedItems":[{"path":"RULES.md","errorMessage":"存在人工修订"}]},
+                   {"type":"RULES","name":"团队规约","receiveStatus":"UPDATED"}]}
+                """;
+        var event=Map.<String,Object>of("source_system","fixture","role_name","后端开发",
+                "external_role_id","role-1","change_summary_json",summary);
+        var snapshot=factory.prepare(9,"{\"updateBatchId\":5}");
+        assertThat(factory.card(event,snapshot).toString()).contains("部分失败","团队规约","原包已保存",
+                "RULES.md","存在人工修订","batchId=5").doesNotContain("form_submit","SKILL_PUBLISH_ALL","ASDM_PUBLISH");
+        verifyNoInteractions(imports,db);
+    }
+
     @Test void cardUsesOnlyCurrentRolePublishedWikiParents() {
         var parents=mock(ExternalRoleWikiParentService.class);
         factory.setRoleWikiParents(parents);

@@ -33,7 +33,7 @@ public class ExternalRoleCardFactory {
             Map<String,Object> snapshot;
             if(stored instanceof String raw && raw.trim().startsWith("[")) snapshot=new LinkedHashMap<>(Map.of("resources",json.readValue(raw,new TypeReference<List<Map<String,Object>>>(){})));
             else snapshot=json.readValue(String.valueOf(stored),new TypeReference<>(){});
-            if(snapshot.containsKey("docs")) return snapshot;
+            if(snapshot.containsKey("docs") || snapshot.containsKey("updateBatchId")) return snapshot;
             @SuppressWarnings("unchecked") List<Map<String,Object>> resources=(List<Map<String,Object>>)snapshot.get("resources");
             Map<String,Object> docs=new LinkedHashMap<>(); int index=0; boolean overflow=false;
             for(Map<String,Object> resource:resources) if("DOCUMENT".equals(resource.get("resourceType"))) {
@@ -51,6 +51,7 @@ public class ExternalRoleCardFactory {
     }
 
     public Map<String,Object> card(Map<String,Object> event,Map<String,Object> snapshot) {
+        if (snapshot.containsKey("updateBatchId")) return resultCard(event,snapshot);
         long eventId=number(event.get("id"));long roleId=number(event.get("role_id"));
         String status=String.valueOf(event.get("role_status"));
         List<Object> elements=new ArrayList<>();
@@ -94,7 +95,7 @@ public class ExternalRoleCardFactory {
                 List<Map<String,Object>> scopes=new ArrayList<>();scopes.add(option("平台级 Wiki","platform"));
                 if(activeTeams.size()<=80) activeTeams.forEach(t->scopes.add(option(String.valueOf(t.get("team_name")),"team:"+t.get("id"))));
                 form.add(select("select_static","scope","Wiki 发布范围",scopes,"platform"));
-                form.add(select("select_static","category","知识分类",List.of(option("Skill 与工具","SKILL_TOOL"),option("项目背景","PROJECT_CONTEXT"),option("内部知识","INTERNAL_KNOWLEDGE"),option("其他","OTHER")),"OTHER"));
+                form.add(select("select_static","category","知识分类",List.of(option("Skill 与工具","SKILL_TOOL"),option("项目上下文","PROJECT_CONTEXT"),option("规约","RULES"),option("企业内部知识","INTERNAL_KNOWLEDGE"),option("其他","OTHER")),"OTHER"));
                 List<Map<String,Object>> parents=new ArrayList<>();parents.add(option("根目录 / 不指定","root"));
                 List<ExternalRoleWikiParentService.ParentOption> candidates=roleWikiParents.listForCard(roleId,limit+1);
                 if(candidates.size()>limit) form.add(markdown("当前角色可用父 Wiki 超过卡片上限，请[打开外部资源页面按角色筛选]("+webBase+"/admin/external-resources)；仍可选择根目录导入。"));
@@ -130,6 +131,69 @@ public class ExternalRoleCardFactory {
     }
     private Map<String,Object> option(String text,String value){return Map.of("text",plain(text),"value",value);}
     private Map<String,Object> plain(String text){return Map.of("tag","plain_text","content",text);}
+    private Map<String,Object> resultCard(Map<String,Object> event, Map<String,Object> snapshot) {
+        try {
+            var summary=json.readValue(String.valueOf(event.get("change_summary_json")),new TypeReference<Map<String,Object>>(){});
+            int failures=((Number)summary.get("failures")).intValue();
+            List<Object> elements=new ArrayList<>();
+            elements.add(markdown("**来源：** "+escape(event.get("source_system"))+"  \n**角色：** "+escape(event.get("role_name"))+"（"+escape(event.get("external_role_id"))+"）"));
+            elements.add(markdown("本批资源 "+summary.get("total")+" 项 · 失败记录 "+failures+" 项"
+                    +(Boolean.TRUE.equals(summary.get("roleChanged"))?" · 角色已更新（"+event.get("role_status")+"）":"")));
+            if (summary.get("counts") instanceof Map<?,?> counts && !counts.isEmpty())
+                elements.add(markdown(counts.entrySet().stream().map(entry->typeLabel(String.valueOf(entry.getKey()))+" "+entry.getValue())
+                        .collect(java.util.stream.Collectors.joining(" · "))));
+            if (summary.get("details") instanceof List<?> details) for (Object item : details) {
+                if (!(item instanceof Map<?,?> detail)) continue;
+                String type=String.valueOf(detail.get("type"));
+                String status=String.valueOf(detail.get("receiveStatus"));
+                String publish=String.valueOf(detail.get("publishStatus"));
+                String change=switch(status) {
+                    case "CREATED" -> "新增"; case "UPDATED" -> "更新"; case "RETRY" -> "故障重试"; case "COMPENSATE" -> "历史补发"; case "SPECIALIZED","SPECIALIZED_FAILED" -> "ASDM 专项处理"; default -> "接收失败";
+                };
+                if (detail.get("previousType")!=null && !type.equals(detail.get("previousType")))
+                    change=typeLabel(String.valueOf(detail.get("previousType")))+" → "+typeLabel(type);
+                String outcome = switch(status) {
+                    case "FAILED" -> "接收失败"; case "SPECIALIZED_FAILED" -> "专项处理失败"; case "SPECIALIZED" -> "平台 Wiki 及下载资产已更新";
+                    default -> switch (publish) {
+                    case "SUCCEEDED" -> switch (type) {
+                        case "DOCUMENT" -> "平台 Wiki "+detail.get("successCount")+" 篇已发布";
+                        case "ASDM-TOOL" -> "平台 Wiki 与工具包下载已发布";
+                        default -> "已全平台发布";
+                    };
+                    case "PARTIAL" -> "Wiki "+detail.get("successCount")+" 篇已发布，"+detail.get("failureCount")+" 篇失败";
+                    case "FAILED" -> "自动发布失败"; case "SUPERSEDED" -> "已被后续更新取代";
+                    default -> "原包已保存";
+                    };
+                };
+                String line="**"+typeLabel(type)+"** · "+change+" · "+escape(detail.get("name")==null?detail.get("externalResourceId"):detail.get("name"))
+                        +" · "+outcome;
+                if (detail.get("version")!=null) line+=" · "+escape(detail.get("version"));
+                if (detail.get("errorMessage")!=null) line+="  \n"+escape(ExternalAutoPublishQueue.limit(String.valueOf(detail.get("errorMessage")),140));
+                if (detail.get("failedItems") instanceof List<?> paths) for (Object candidate : paths) {
+                    if (candidate instanceof Map<?,?> path && path.get("path")!=null)
+                        line+="  \n"+escape(path.get("path"))+" · "+escape(ExternalAutoPublishQueue.limit(String.valueOf(path.get("errorMessage")),100));
+                }
+                elements.add(markdown(line));
+            }
+            if (((Number)summary.get("remaining")).intValue()>0) elements.add(markdown("另有 "+summary.get("remaining")+" 项，请查看详情"));
+            elements.add(markdown("[查看本次更新详情]("+webBase+"/admin/external-resources?batchId="+number(snapshot.get("updateBatchId"))+")"));
+            String heading=switch (String.valueOf(summary.get("outcome"))) {
+                case "FAILED" -> "外部资源更新失败";
+                case "PARTIAL" -> "外部资源更新完成（部分失败）";
+                case "SUPERSEDED" -> "外部资源更新已被取代";
+                default -> "外部资源更新完成";
+            };
+            return CollabFeishuCardLayout.card("研枢 · "+heading,failures>0?"orange":"green",elements);
+        } catch (Exception ex) { throw new IllegalStateException("Invalid external update card summary",ex); }
+    }
+
+    private static String typeLabel(String type) {
+        return switch(type) {
+            case "SKILL" -> "Skill"; case "DOCUMENT" -> "描述文档"; case "RULES" -> "规约";
+            case "CONTEXT" -> "上下文"; case "ASDM-TOOL" -> "ASDM 工具集"; default -> "资源";
+        };
+    }
+
     private Map<String,Object> markdown(String text){return CollabFeishuCardLayout.markdown(text);}
     private String escape(Object value){return CollabFeishuCardLayout.escape(value==null?"":String.valueOf(value));}
     private long number(Object value){return ((Number)value).longValue();}
