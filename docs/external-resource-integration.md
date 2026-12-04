@@ -38,3 +38,10 @@
 迁移前排空旧 Skill/Wiki/ASDM 批任务并停止旧版接收节点，随后执行 Flyway 迁移。自动发布默认开启，可通过 `INTEGRATION_EXTERNAL_AUTO_PUBLISH_SOURCE_SYSTEMS` 限定灰度来源。自动来源的旧 Skill/Wiki/ASDM 手工发布接口返回 `AUTO_PUBLICATION_ENABLED`。未发布存量默认保留，由管理员按来源提交补偿。
 
 设置 `INTEGRATION_EXTERNAL_AUTO_PUBLISH_WORKER_ENABLED=false` 可暂停认领任务，接收继续持久化新任务。类型转换与结果卡分别由 `INTEGRATION_EXTERNAL_TYPE_CHANGE_ENABLED` 和 `INTEGRATION_EXTERNAL_ROLE_UPDATE_CARD_ENABLED` 控制。飞书投递还依赖现有飞书事件配置和有效的管理员 Open ID。
+
+
+## 全流程助手
+
+全流程助手使用支持资源协议 v2 的 DSH runtime，自主解析角色、查找资源并提交交付清单。技能、描述 Wiki 和 ASDM 使用现有可见性。各接入来源的规约和上下文原包按现有角色可见性提供。下载时重验会话所有者、角色和版本。描述 Wiki 与原包分别交付。
+
+同步部署新版 Java 后端、DSH runtime 和 Web。`AGENT_RETRIEVAL_RESOURCE_PROTOCOL_V2=false` 可临时使用 schema 4 的旧交付协议。

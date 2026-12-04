@@ -267,7 +267,8 @@ skill-platform:
     encryption-key: ${SKILL_USAGE_ENCRYPTION_KEY:}
 agent:
   retrieval:
-    direct-enabled: ${AGENT_RETRIEVAL_DIRECT_ENABLED:false}
+    direct-enabled: ${AGENT_RETRIEVAL_DIRECT_ENABLED:true}
+    resource-protocol-v2: ${AGENT_RETRIEVAL_RESOURCE_PROTOCOL_V2:true}
     v3-enabled: ${AGENT_RETRIEVAL_V3_ENABLED:false}
     non-role-optimization-enabled: ${AGENT_RETRIEVAL_NON_ROLE_OPTIMIZATION_ENABLED:false}
   intent:

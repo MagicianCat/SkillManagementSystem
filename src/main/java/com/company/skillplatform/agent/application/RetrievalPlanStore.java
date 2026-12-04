@@ -58,9 +58,20 @@ public class RetrievalPlanStore {
         return result;
     }
 
+    @org.springframework.beans.factory.annotation.Value("${agent.retrieval.resource-protocol-v2:true}")
+    private boolean resourceProtocolV2;
+
+    public boolean resourceProtocolV2(String run) {
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM agent_run_intent_plan WHERE run_key=? AND schema_version=4
+                AND JSON_EXTRACT(retrieval_plan_json,'$.resourceProtocolVersion')=2)
+                """,Boolean.class,run));
+    }
+
     public Map<String,Object> saveDirect(String runKey) {
         var contract=new LinkedHashMap<String,Object>();
         contract.put("schemaVersion",4);
+        if(resourceProtocolV2)contract.put("resourceProtocolVersion",2);
         contract.put("route","DSH_DIRECT");
         contract.put("status","READY");
         contract.put("intents",List.of());
@@ -70,7 +81,7 @@ public class RetrievalPlanStore {
         contract.put("allowedArtifacts",List.of("ANSWER","SKILL","SOURCE_LINK"));
         contract.put("allowedCapabilities",List.of("user.context.read","retrieval.plan.read","role.resolve",
                 "knowledge.catalog.list","knowledge.search","wiki.search","wiki.read","skill.search","skill.detail",
-                "skill.file.read","feishu.search","feishu.read","recommendation.submit"));
+                "skill.file.read","feishu.search","feishu.read",resourceProtocolV2?"resource.recommendation.submit":"recommendation.submit"));
         contract.put("modelAdvice",Map.of("status","SKIPPED"));
         contract.put("catalogViews",Map.of());
         insert(runKey,contract,4);
@@ -143,7 +154,7 @@ public class RetrievalPlanStore {
                   AND prev.run_no BETWEEN cur.run_no-2 AND cur.run_no-1
                 JOIN agent_run_retrieval_evidence e ON e.run_key=prev.run_key
                 WHERE cur.run_key=? AND prev.status='SUCCEEDED'
-                  AND ((e.evidence_kind LIKE 'DIRECT!_%' ESCAPE '!' AND e.evidence_kind<>'DIRECT_FEISHU_OFFER') OR
+                  AND ((e.evidence_kind LIKE 'DIRECT!_%' ESCAPE '!' AND e.evidence_kind NOT IN ('DIRECT_FEISHU_OFFER','DIRECT_RESOURCE_OFFER','DIRECT_RESOURCE_ITEM','DIRECT_RESOURCE_RESULT')) OR
                        (e.evidence_kind IN ('ASDM-TOOL','DOCUMENT','SKILL')
                         AND JSON_EXTRACT(e.metadata_json,'$.presentedOrdinal') IS NOT NULL))
                 ORDER BY prev.run_no DESC,e.id LIMIT 30

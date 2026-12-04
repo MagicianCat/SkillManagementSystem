@@ -81,6 +81,9 @@ public class ExternalRoleDirectoryService {
                   OR EXISTS (SELECT 1 FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id
                 """+WIKI+ASDM+PLATFORM+" WHERE rr.role_id=er.id AND "+ASDM_VISIBLE+"""
                   )
+                  OR EXISTS (SELECT 1 FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id
+                """+ARCHIVE+" WHERE rr.role_id=er.id AND "+ARCHIVE_VISIBLE+"""
+                  )
                  ) ORDER BY er.id,c.term LIMIT 5001
                 """,args,(rs,row)->new Name(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5)));
     }

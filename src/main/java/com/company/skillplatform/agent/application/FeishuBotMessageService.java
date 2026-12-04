@@ -167,7 +167,19 @@ public class FeishuBotMessageService {
         if (session == null) { fail(id, "AGENT_SESSION_NOT_FOUND"); return; }
         if (!"SUCCEEDED".equals(run.getStatus())) { replyText(message, "研途助手处理失败，请稍后重试。", "group".equalsIgnoreCase(message.getChatType())); return; }
         AgentConversationService.SessionView result = conversation.get(session.getSessionKey(), message.getOwnerUserId());
-        String answer = result.messages().stream().filter(item -> "ASSISTANT".equals(item.role())).reduce((first, second) -> second).map(AgentConversationService.MessageView::content).orElse("Agent 未返回可展示的回答。");
+        var answerMessage=result.messages().stream().filter(item -> "ASSISTANT".equals(item.role())
+                && message.getAgentRunKey().equals(item.runKey())).reduce((first,second)->second).orElse(null);
+        String answer=answerMessage==null?"Agent 未返回可展示的回答。":answerMessage.content();
+        if(answerMessage!=null && answerMessage.resourceDelivery()!=null
+                && answerMessage.resourceDelivery().get("items") instanceof List<?> items && !items.isEmpty()){
+            var resources=new StringBuilder(answer).append("\n\n**本轮资源**");
+            for(Object value:items) if(value instanceof Map<?,?> item && item.get("downloadUrl") instanceof String path
+                    && path.startsWith("/") && !path.startsWith("//")){
+                String title=String.valueOf(item.get("title")).replaceAll("[\\[\\]\r\n]"," ");
+                resources.append("\n- [").append(title).append("](").append(webBaseUrl).append(path).append(")");
+            }
+            answer=resources.toString();
+        }
         replyResult(message, answer, result.latestRecommendation(), message.getAgentRunKey(), session, "group".equalsIgnoreCase(message.getChatType()));
     }
 

@@ -23,6 +23,7 @@ public class AgentBatchDownloadService {
     private final SkillVersionRepository versions;
     private final BundleService bundles;
     private final ObjectMapper json;
+    @org.springframework.beans.factory.annotation.Autowired private AgentResourceDelivery resources;
 
     public AgentBatchDownloadService(AgentRunRepository runs, AgentRecommendationRepository recommendations,
             SkillService skills, SkillVersionRepository versions, BundleService bundles, ObjectMapper json) {
@@ -47,6 +48,18 @@ public class AgentBatchDownloadService {
             throw new BusinessException("AGENT_BUNDLE_CONTEXT_MISMATCH","Bundle target must match the Agent run context",HttpStatus.UNPROCESSABLE_ENTITY);
         String targetPlatform=runPlatform!=null?runPlatform:requestedPlatform!=null?requestedPlatform:"CODEBUDDY";
         String targetOs=runOs!=null?runOs:requestedOs!=null?requestedOs:"ANY";
+        Map<String,Long> recommended = resources!=null && "SUCCEEDED".equals(run.getStatus()) && resources.result(runKey).isPresent()
+                ? resources.downloadableSkills(runKey,owner,run.getSession().getKnowledgeScope())
+                : legacyRecommendation(runKey);
+        Set<String> selected=skillKeys==null||skillKeys.isEmpty()?recommended.keySet():new LinkedHashSet<>(skillKeys);
+        if(!recommended.keySet().containsAll(selected))throw new BusinessException("AGENT_BUNDLE_SKILL_NOT_RECOMMENDED","Requested skill does not belong to this recommendation",HttpStatus.UNPROCESSABLE_ENTITY);
+        List<com.company.skillplatform.version.infrastructure.entity.SkillVersionEntity> roots = new ArrayList<>();
+        for(String key:selected){var version=versions.findById(recommended.get(key)).orElseThrow(()->new BusinessException("AGENT_RECOMMENDATION_INVALID","Recommended version does not exist",HttpStatus.UNPROCESSABLE_ENTITY));if(!key.equals(version.getSkill().getSkillKey())||!(version.getLifecycleStatus()==LifecycleStatus.PUBLISHED||version.getLifecycleStatus()==LifecycleStatus.DEPRECATED))throw new BusinessException("AGENT_RECOMMENDATION_INVALID","Recommended version is not downloadable",HttpStatus.UNPROCESSABLE_ENTITY);roots.add(version);}
+        if (roots.isEmpty()) throw new BusinessException("AGENT_RECOMMENDATION_EMPTY", "Recommendation has no downloadable skills", HttpStatus.UNPROCESSABLE_ENTITY);
+        return bundles.createAgentBundle(roots,targetPlatform,targetOs,owner);
+    }
+
+    private Map<String,Long> legacyRecommendation(String runKey) {
         var recommendation = recommendations.findByRunRef(runKey)
                 .orElseThrow(() -> new BusinessException("AGENT_RECOMMENDATION_NOT_FOUND", "No recommendation found", HttpStatus.NOT_FOUND));
         Map<String, Object> payload;
@@ -65,12 +78,7 @@ public class AgentBatchDownloadService {
             if(!(rawVersionId instanceof Number number))throw new BusinessException("AGENT_RECOMMENDATION_INVALID","Recommendation has no trusted version",HttpStatus.UNPROCESSABLE_ENTITY);
             recommended.put(key,number.longValue());
         }
-        Set<String> selected=skillKeys==null||skillKeys.isEmpty()?recommended.keySet():new LinkedHashSet<>(skillKeys);
-        if(!recommended.keySet().containsAll(selected))throw new BusinessException("AGENT_BUNDLE_SKILL_NOT_RECOMMENDED","Requested skill does not belong to this recommendation",HttpStatus.UNPROCESSABLE_ENTITY);
-        List<com.company.skillplatform.version.infrastructure.entity.SkillVersionEntity> roots = new ArrayList<>();
-        for(String key:selected){var version=versions.findById(recommended.get(key)).orElseThrow(()->new BusinessException("AGENT_RECOMMENDATION_INVALID","Recommended version does not exist",HttpStatus.UNPROCESSABLE_ENTITY));if(!key.equals(version.getSkill().getSkillKey())||!(version.getLifecycleStatus()==LifecycleStatus.PUBLISHED||version.getLifecycleStatus()==LifecycleStatus.DEPRECATED))throw new BusinessException("AGENT_RECOMMENDATION_INVALID","Recommended version is not downloadable",HttpStatus.UNPROCESSABLE_ENTITY);roots.add(version);}
-        if (roots.isEmpty()) throw new BusinessException("AGENT_RECOMMENDATION_EMPTY", "Recommendation has no downloadable skills", HttpStatus.UNPROCESSABLE_ENTITY);
-        return bundles.createAgentBundle(roots,targetPlatform,targetOs,owner);
+        return recommended;
     }
     @org.springframework.beans.factory.annotation.Autowired private RetrievalPlanStore retrievalPlans;
     @org.springframework.beans.factory.annotation.Autowired private com.company.skillplatform.knowledge.application.StructuredCatalogService catalogs;

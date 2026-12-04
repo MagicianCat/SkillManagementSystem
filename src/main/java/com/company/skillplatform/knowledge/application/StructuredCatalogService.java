@@ -26,6 +26,8 @@ public class StructuredCatalogService {
     static final String SKILL_VISIBLE = """
             r.resource_type='SKILL' AND s.status='ACTIVE' AND s.scope_type='PLATFORM'
             AND sv.lifecycle_status IN ('PUBLISHED','DEPRECATED')
+            AND NOT EXISTS (SELECT 1 FROM external_publish_binding b WHERE b.resource_id=r.id
+              AND b.target_type='SKILL' AND (b.sync_status<>'CURRENT' OR b.target_id<>s.id))
             AND EXISTS (SELECT 1 FROM skill_artifact artifact WHERE artifact.skill_version_id=sv.id AND artifact.status='AVAILABLE')
             """;
     private static final String DIRECT_SKILL = """
@@ -52,15 +54,24 @@ public class StructuredCatalogService {
     @org.springframework.beans.factory.annotation.Autowired
     private com.company.skillplatform.skill.application.SkillService skills;
 
+    static boolean archiveKind(String kind) { return "RULES".equals(kind) || "CONTEXT".equals(kind); }
+
+    static final String ARCHIVE = """
+            JOIN external_resource_version raw ON raw.id=r.current_version_id AND raw.resource_type=r.resource_type
+            AND raw.storage_status='AVAILABLE'
+            """;
+    static final String ARCHIVE_VISIBLE = "r.resource_type IN ('RULES','CONTEXT')";
+
     @org.springframework.transaction.annotation.Transactional(readOnly=true)
     public Page listDirect(long user,String scope,Long roleId,String kind,String category,int page,int size,String keyword) {
         if(page<0||page>10000||size<1||size>50)throw new IllegalArgumentException("Invalid catalog pagination");
-        if(!Set.of("DOCUMENT","SKILL","ASDM-TOOL").contains(kind))throw new IllegalArgumentException("Invalid catalog resourceKind");
+        if(!Set.of("DOCUMENT","SKILL","ASDM-TOOL","RULES","CONTEXT").contains(kind))throw new IllegalArgumentException("Invalid catalog resourceKind");
         if(category!=null){
             if(!"DOCUMENT".equals(kind))throw new IllegalArgumentException("category is only supported for DOCUMENT");
             com.company.skillplatform.wiki.domain.WikiKnowledgeCategory.parse(category,null);
         }
         if(roleId!=null)return list(user,scope,roleId,kind,category,page,size,keyword,null,null,true);
+        if(archiveKind(kind))throw new IllegalArgumentException("RULES and CONTEXT require roleId");
         if("ASDM-TOOL".equals(kind))return listPlatformAsdm(user,scope,keyword,page,size);
         var paging=org.springframework.data.domain.PageRequest.of(page,size,org.springframework.data.domain.Sort.by("id"));
         if("SKILL".equals(kind)){
@@ -158,7 +169,7 @@ public class StructuredCatalogService {
         if(page<0)throw new IllegalArgumentException("Invalid catalog page");
         List<Long> teamIds=teams(user,scope);
         var args=new HashMap<String,Object>();
-        args.put("role",roleId); args.put("category",category); args.put("teams",teamIds);
+        args.put("role",roleId); args.put("category",category); args.put("kind",kind); args.put("teams",teamIds);
         String term=keyword==null?"":keyword.strip();
         if(term.length()>200)throw new IllegalArgumentException("Catalog keyword too long");
         args.put("keyword",term.isEmpty()?null:"%"+term.replace("!","!!").replace("%","!%").replace("_","!_")+"%");
@@ -185,6 +196,12 @@ public class StructuredCatalogService {
                           OR EXISTS (SELECT 1 FROM external_asdm_command_category cm WHERE cm.asset_id=a.id
                                       AND cm.mapping_status='ACTIVE' AND cm.tool_name=:exact))
                     """;
+            case "RULES","CONTEXT" -> "SELECT DISTINCT r.id,r.name title,raw.id versionId,raw.external_version version,"
+                    +"raw.file_name fileName,LEFT(r.description,240) description,rb.role_name roleName "
+                    +"FROM external_role rb JOIN external_role_resource rr ON rr.role_id=rb.id "
+                    +"JOIN external_resource r ON r.id=rr.resource_id "+ARCHIVE
+                    +" WHERE rb.status='ACTIVE' AND rb.id=:role AND r.resource_type=:kind AND "+ARCHIVE_VISIBLE
+                    +" AND (:keyword IS NULL OR r.name LIKE :keyword ESCAPE '!' OR raw.file_name LIKE :keyword ESCAPE '!')";
             default -> throw new IllegalArgumentException("Unsupported catalog kind");
         };
         if(objectId!=null){
@@ -195,6 +212,7 @@ public class StructuredCatalogService {
         var rows=db.queryForList(query+" ORDER BY id LIMIT :limit OFFSET :offset",args);
         for(var row:rows){
             long id=((Number)row.get("id")).longValue();
+            if (archiveKind(kind)) { row.put("resourceType",kind); row.put("roleId",roleId); continue; }
             String url=switch(kind){
                 case "DOCUMENT" -> wikiUrl(id,"PLATFORM".equals(row.get("audience")));
                 case "SKILL" -> "/skills/"+row.get("skillKey");
@@ -204,6 +222,26 @@ public class StructuredCatalogService {
             if("ASDM-TOOL".equals(kind))row.put("downloadUrl",asdm.urlFor(id));
         }
         return new Page(total,page,limit,rows);
+    }
+
+    public boolean currentDirect(long user,String scope,long role,String kind,long id,long version,String audience) {
+        String effectiveScope="PLATFORM".equals(audience)?"PLATFORM_PUBLIC_ONLY":scope;
+        return list(user,effectiveScope,role,kind,null,0,1,null,null,id,true).items().stream().anyMatch(row->
+                ((Number)row.get("versionId")).longValue()==version &&
+                Objects.equals(Objects.toString(row.get("audience"),""),audience));
+    }
+
+    public Map<String,Object> rawArchive(long user,String scope,long role,String kind,long id,long version) {
+        if(!archiveKind(kind) || !currentDirect(user,scope,role,kind,id,version,""))
+            throw new com.company.skillplatform.common.application.BusinessException("RESOURCE_VERSION_CHANGED",
+                    "原始资源已变化或不可访问，请重新查询",org.springframework.http.HttpStatus.CONFLICT);
+        return db.queryForList("""
+                SELECT raw.object_key,raw.file_name FROM external_role er JOIN external_role_resource rr ON er.id=rr.role_id
+                JOIN external_resource r ON r.id=rr.resource_id
+                """+ARCHIVE+" WHERE er.id=:role AND er.status='ACTIVE' AND r.id=:id AND raw.id=:version AND r.resource_type=:kind AND "+ARCHIVE_VISIBLE,
+                Map.of("role",role,"id",id,"version",version,"kind",kind)).stream()
+                .findFirst().orElseThrow(()->new com.company.skillplatform.common.application.BusinessException(
+                        "RESOURCE_VERSION_CHANGED","原始资源已变化，请重新查询",org.springframework.http.HttpStatus.CONFLICT));
     }
 
     public Map<Long,List<Map<String,Object>>> asdmCommands(Page assets) {

@@ -12,7 +12,7 @@ public class ExternalWikiRoleResolver {
             d.source_system=r.source_system AND d.source_resource_id=r.external_resource_id
             AND ((r.resource_type='DOCUMENT' AND d.source_entry_path IS NOT NULL AND d.source_entry_path<>'ASDM-TOOL')
               OR (r.resource_type='ASDM-TOOL' AND d.source_entry_path='ASDM-TOOL'))
-            AND NOT EXISTS (SELECT 1 FROM external_publish_binding eb WHERE eb.target_type='WIKI'
+            AND NOT EXISTS (SELECT 1 FROM external_publish_binding eb WHERE eb.target_type IN ('WIKI','ASDM_TOOL')
               AND eb.target_id=d.id AND eb.sync_status<>'CURRENT')
             """;
     private final NamedParameterJdbcTemplate db;

@@ -98,6 +98,12 @@ public class AgentConversationService {
 
     public List<String> catalogIds(String runKey,long owner) {
         requireRun(runKey,owner);
+        if(retrievalPlans.resourceProtocolV2(runKey)){
+            var delivery=resources.result(runKey).orElse(null);
+            return delivery!=null && delivery.get("catalogs") instanceof List<?> selected
+                    ?selected.stream().filter(Map.class::isInstance).map(row->String.valueOf(((Map<?,?>)row).get("id"))).toList()
+                    :List.of();
+        }
         if(retrievalPlans.isDirect(runKey))return List.copyOf(retrievalPlans.catalogViews(runKey).keySet());
         return retrievalPlans.find(runKey)
                 .stream().flatMap(plan->plan.tasks().stream().filter(plan::isCatalog))
@@ -132,6 +138,8 @@ public class AgentConversationService {
         text.append("\n[打开资源目录](").append(catalogUrl).append(")");
         return text.toString();
     }
+    @org.springframework.beans.factory.annotation.Autowired private AgentResourceDelivery resources;
+
     private void dispatch(String runKey,Long owner){
         if(runs.claimPendingRun(runKey,java.time.Instant.now())==0)return;
         AgentRunEntity run=requireRun(runKey,owner);AgentSessionEntity session=run.getSession();
@@ -146,17 +154,11 @@ public class AgentConversationService {
             if(directRetrievalEnabled&&"skill-advisor".equals(session.getProfileKey())){
                 phase="direct_retrieval";
                 long started=System.nanoTime();
-                var fast=retrievalPlanner.directCatalog(owner,session.getKnowledgeScope(),current);
                 if(!isRunning(runKey))return;
-                if(fast.isPresent()){
-                    var retrieval=fast.get();
-                    retrievalPlans.save(runKey,retrieval,"FAST_CATALOG");
-                    observeRoute(runKey,"FAST_CATALOG",started,null);
-                    completeRun(runKey,withMixedCatalog(runKey,"","FAST_CATALOG"));
-                    return;
-                }
                 plan=new LinkedHashMap<>(retrievalPlans.saveDirect(runKey));
-                plan.put("trustedReferences",retrievalPlans.directReferences(runKey));
+                plan.put("trustedReferences",retrievalPlans.resourceProtocolV2(runKey)
+                        ?resources.recentDelivered(runKey,owner,session.getKnowledgeScope())
+                        :retrievalPlans.directReferences(runKey));
                 observeRoute(runKey,"DSH_DIRECT",started,null);
             }else if(retrievalPlanner!=null&&flexibleRetrievalEnabled&&"skill-advisor".equals(session.getProfileKey())){
                 phase="retrieval_plan";
@@ -270,6 +272,11 @@ public class AgentConversationService {
     }
 
     private String directAnswer(String runKey,String answer){
+        if(retrievalPlans.resourceProtocolV2(runKey)){
+            resources.result(runKey).orElseThrow(()->new BusinessException("DELIVERY_INCOMPLETE",
+                    "本轮未提交资源交付结果",org.springframework.http.HttpStatus.CONFLICT));
+            return answer;
+        }
         var sources=new LinkedHashMap<String,String>();
         for(var source:retrievalPlans.directSources(runKey)){
             if(source.get("sourceUrl") instanceof String url && !url.matches(".*[\\s<>()].*")
@@ -427,12 +434,15 @@ public class AgentConversationService {
         }
         recordRun(runKey,"SUCCESS",null);
         if(!catalogRecommendation.isEmpty())events.publish(runKey,"recommendation.completed",catalogRecommendation);
-        events.publish(runKey,"run.completed",Map.of("runKey",runKey,"message",answer));
+        var terminal=new LinkedHashMap<String,Object>(Map.of("runKey",runKey,"message",answer));
+        if(resources!=null) resources.result(runKey).ifPresent(result->terminal.put("resourceDelivery",result));
+        events.publish(runKey,"run.completed",terminal);
     }
 
     private Map<String,Object> persistCatalogRecommendation(AgentRunEntity run){
         if(retrievalPlans==null)return Map.of();
         String runKey=run.getRunKey();
+        if(retrievalPlans.resourceProtocolV2(runKey))return Map.of();
         var plan=retrievalPlans.find(runKey).orElse(null);
         if(plan==null)return Map.of();
         var session=run.getSession();
@@ -482,7 +492,7 @@ public class AgentConversationService {
     private void failRun(String runKey,String code,String message){AgentRunEntity run=runs.findByRunKey(runKey).orElseThrow();if(!List.of("PENDING","RUNNING").contains(run.getStatus()))return;run.failed(code,message);runs.save(run);recordRun(runKey,"FAILED",code);events.publish(runKey,"run.failed",Map.of("runKey",runKey,"code",code,"message",message));}
     private void recordRun(String runKey,String outcome,String code){if(ops==null)return;var fact=new OpsEventService.Event("agent-run:"+runKey+":"+outcome,"agent.run.terminal","AGENT","run",outcome,"GLOBAL",code,runKey,null,null,null,null,null);if("FAILED".equals(outcome))ops.recordFailure(fact);else ops.record(fact);}
     private void cancelRuntime(String runKey){AgentRunEntity run=runs.findByRunKey(runKey).orElseThrow();if(!List.of("PENDING","RUNNING").contains(run.getStatus()))return;run.cancelled();runs.save(run);recordRun(runKey,"CANCELLED",null);events.publish(runKey,"run.cancelled",Map.of("runKey",runKey));}
-    private String runtimeFailureCode(Object value){String code=value==null?"AGENT_RUNTIME_FAILED":String.valueOf(value);return Set.of("EMPTY_RESPONSE_AFTER_RETRY","MODEL_NO_PROGRESS","RUNTIME_TIMEOUT","AGENT_RUNTIME_FAILED").contains(code)?code:"AGENT_RUNTIME_FAILED";}
+    private String runtimeFailureCode(Object value){String code=value==null?"AGENT_RUNTIME_FAILED":String.valueOf(value);return Set.of("EMPTY_RESPONSE_AFTER_RETRY","MODEL_NO_PROGRESS","RUNTIME_TIMEOUT","AGENT_RUNTIME_FAILED","DELIVERY_INCOMPLETE").contains(code)?code:"AGENT_RUNTIME_FAILED";}
     private String runtimeFailureMessage(String code){return switch(code){case "EMPTY_RESPONSE_AFTER_RETRY"->"模型未生成最终回答，请稍后重试";case "MODEL_NO_PROGRESS"->"模型长时间没有进展，请稍后重试";case "RUNTIME_TIMEOUT"->"Agent 运行超时，请缩小问题范围后重试";default->"Agent 运行失败，请稍后重试";};}
     private Map<String,Object> safePhaseData(Map<String,Object> data){
         String phase=string(data.get("phase"));
@@ -513,12 +523,24 @@ public class AgentConversationService {
     private AgentRunEntity requireRun(String key,Long owner){return runs.findByRunKeyAndSessionOwnerUserId(key,owner).orElseThrow(()->error("AGENT_RUN_NOT_FOUND","Agent run not found",HttpStatus.NOT_FOUND));}
     private BusinessException error(String code,String message,HttpStatus status){return new BusinessException(code,message,status);}
     private SessionSummary summary(AgentSessionEntity s){return new SessionSummary(s.getSessionKey(),s.getTitle(),s.getStatus(),s.getProfileKey(),s.getPlatform(),s.getOsType(),s.getLastMessageAt());}
-    private SessionView view(AgentSessionEntity s,List<AgentMessageEntity>ms,AgentRunEntity run,RecommendationView rec){return new SessionView(summary(s),ms.stream().map(m->new MessageView(m.getSequenceNo(),m.getRole(),"ASSISTANT".equals(m.getRole())?AgentAnswerPresentation.clean(m.getContent()):m.getContent(),m.getStatus(),m.getRun()==null?null:m.getRun().getRunKey(),"ASSISTANT".equals(m.getRole())?recommendation(m.getRun()):null)).toList(),run==null?null:runView(run,rec),rec);}
+    private SessionView view(AgentSessionEntity s,List<AgentMessageEntity>ms,AgentRunEntity run,RecommendationView rec){return new SessionView(summary(s),ms.stream().map(m->new MessageView(m.getSequenceNo(),m.getRole(),"ASSISTANT".equals(m.getRole())?AgentAnswerPresentation.clean(m.getContent()):m.getContent(),m.getStatus(),m.getRun()==null?null:m.getRun().getRunKey(),"ASSISTANT".equals(m.getRole())?recommendation(m.getRun()):null,
+                "ASSISTANT".equals(m.getRole())&&m.getRun()!=null&&resources!=null?resources.result(m.getRun().getRunKey()).orElse(null):null)).toList(),run==null?null:runView(run,rec),rec);}
     private RunView runView(AgentRunEntity r,RecommendationView rec){return new RunView(r.getRunKey(),r.getStatus(),r.getRunNo(),r.getStartedAt(),r.getFinishedAt(),r.getErrorCode(),r.getErrorMessage(),rec);}
-    @SuppressWarnings("unchecked") private RecommendationView recommendation(AgentRunEntity run){if(run==null)return null;return recommendations.findByRunRef(run.getRunKey()).map(r->{try{Map<String,Object>p=json.readValue(r.getPayload(),new TypeReference<>(){});return new RecommendationView(AgentAnswerPresentation.clean(r.getSummary()),r.getStatus(),((List<Map<String,Object>>)p.getOrDefault("items",List.of())).stream().map(AgentAnswerPresentation::recommendationItem).toList());}catch(Exception e){return new RecommendationView(AgentAnswerPresentation.clean(r.getSummary()),r.getStatus(),List.of());}}).orElse(null);}
+    @SuppressWarnings("unchecked") private RecommendationView recommendation(AgentRunEntity run){
+        if(run==null)return null;
+        if(resources!=null && "SUCCEEDED".equals(run.getStatus()) && resources.result(run.getRunKey()).isPresent()){
+            var items=resources.skillRecommendations(run.getRunKey());
+            return items.isEmpty()?null:new RecommendationView("","VALID",items);
+        }
+        return recommendations.findByRunRef(run.getRunKey()).map(r->{try{Map<String,Object>p=json.readValue(r.getPayload(),new TypeReference<>(){});return new RecommendationView(AgentAnswerPresentation.clean(r.getSummary()),r.getStatus(),((List<Map<String,Object>>)p.getOrDefault("items",List.of())).stream().map(AgentAnswerPresentation::recommendationItem).toList());}catch(Exception e){return new RecommendationView(AgentAnswerPresentation.clean(r.getSummary()),r.getStatus(),List.of());}}).orElse(null);
+    }
     public record ProfileView(String profileKey,String name,String description,List<String>capabilities){}
     public record SessionSummary(String sessionKey,String title,String status,String profileKey,String platform,String osType,java.time.Instant lastMessageAt){}
-    public record MessageView(long sequence,String role,String content,String status,String runKey,RecommendationView recommendation){}
+    public record MessageView(long sequence,String role,String content,String status,String runKey,RecommendationView recommendation,Map<?,?> resourceDelivery){
+        public MessageView(long sequence,String role,String content,String status,String runKey,RecommendationView recommendation){
+            this(sequence,role,content,status,runKey,recommendation,null);
+        }
+    }
     public record RecommendationView(String summary,String status,List<Map<String,Object>>items){}
     public record RunView(String runKey,String status,int runNo,java.time.Instant startedAt,java.time.Instant finishedAt,String errorCode,String errorMessage,RecommendationView recommendation){}
     public record SessionView(SessionSummary session,List<MessageView>messages,RunView latestRun,RecommendationView latestRecommendation){}
