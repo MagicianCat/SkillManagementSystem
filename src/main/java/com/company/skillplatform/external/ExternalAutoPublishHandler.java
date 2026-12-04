@@ -48,6 +48,62 @@ class ExternalAutoPublishHandler {
         return new Target(wikiId,revision,null);
     }
 
+    @org.springframework.transaction.annotation.Transactional
+    public ExternalResourceAdminService.SkillImportResult publishSkillManually(long version,long actor,String requestId) {
+        imports.requireCurrentVersion(version,"SKILL");
+        var resource=db.queryForMap("""
+                SELECT r.id AS resource_id,r.desired_generation AS generation,r.name,r.description,r.development_stage,
+                       r.sub_stage_key,v.sha256,v.external_version
+                FROM external_resource r JOIN external_resource_version v ON v.id=r.current_version_id WHERE v.id=?
+                """,version);
+        int active=db.queryForObject("SELECT COUNT(*) FROM external_auto_publish_job WHERE resource_id=? AND status IN "
+                +ExternalAutoPublishQueue.ACTIVE,Integer.class,resource.get("resource_id"));
+        if(active>0) throw conflict("该 Skill 正在自动发布，请等待任务结束后再手动重推");
+
+        var preparation=imports.prepareSkillForImport(version);
+        String boundCategory=null;
+        if(preparation.exists()) {
+            var current=db.queryForMap("""
+                    SELECT s.scope_type,s.status,s.active_draft_version_id,c.category_key FROM skill s
+                    LEFT JOIN skill_category c ON c.id=s.category_id WHERE s.id=? FOR UPDATE
+                    """,preparation.skillId());
+            if(!"PLATFORM".equals(current.get("scope_type")) || !"ACTIVE".equals(current.get("status")))
+                throw conflict("已绑定的 Skill 无法发布到全平台");
+            boundCategory=(String)current.get("category_key");
+            if(current.get("active_draft_version_id") instanceof Number id) {
+                var draft=skills.version(id.longValue());
+                switch(draft.getLifecycleStatus()) {
+                    case REVIEWING -> workflow.cancelPendingExternal(draft.getId(),actor,requestId);
+                    case APPROVED -> workflow.withdraw(draft.getId(),draft.getVersionNo(),"管理员手动重推外部 Skill",actor,requestId);
+                    default -> { }
+                }
+            }
+        }
+        String name=(String)resource.get("name");
+        String description=Objects.toString(resource.get("description"),"");
+        String subStage=(String)resource.get("sub_stage_key");
+        String digest=(String)resource.get("sha256");
+        var snapshot=new ExternalAutoPublishQueue.Snapshot(name,description,(String)resource.get("development_stage"),
+                subStage,digest,(String)resource.get("external_version"),subStage!=null);
+        Long categoryId=category(snapshot,boundCategory,preparation.exists());
+        var imported=imports.importSkill(version,new ExternalResourceAdminService.SkillImportRequest(
+                preparation.skillKey(),name,description.isBlank()?name:description,categoryId,null,true,true),actor,requestId);
+        workflow.publishExternalDirect(imported.draftVersionId(),"external-manual-"+imported.draftVersionId(),actor,requestId);
+        boolean ownedByAnotherResource=Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM external_publish_binding
+                    WHERE target_type='SKILL' AND target_id=? AND resource_id<>?)
+                """,Boolean.class,imported.skillId(),resource.get("resource_id")));
+        if(!ownedByAnotherResource)
+            bind(resource,"SKILL","@skill",imported.skillId(),digest,imported.draftVersionId());
+        db.update("""
+                UPDATE external_import_record SET action='MANUAL_PUBLISH',generation=?
+                WHERE resource_version_id=? AND draft_version_id=? AND operator_id=? AND action='IMPORT_DRAFT'
+                """,resource.get("generation"),version,imported.draftVersionId(),actor);
+        db.update("UPDATE external_resource SET published_generation=? WHERE id=?",resource.get("generation"),resource.get("resource_id"));
+        imports.audit("EXTERNAL_SKILL_MANUALLY_REPUBLISHED","EXTERNAL_RESOURCE_VERSION",version,actor,requestId);
+        return imported;
+    }
+
     Target skill(Map<String,Object> job, ExternalAutoPublishQueue.Snapshot snapshot, long actor) {
         long jobId = number(job,"id");
         long resource = number(job,"resource_id");

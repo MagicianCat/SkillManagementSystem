@@ -52,6 +52,17 @@ class ExternalAutomationController {
         return queue.detail(id);
     }
 
+    @org.springframework.beans.factory.annotation.Autowired private ExternalAutoPublishHandler publication;
+
+    @PostMapping("/external-resource-versions/{id}/skill:republish")
+    @PreAuthorize("hasAuthority('admin:identity') and hasAuthority('external:resource:skill:publish:direct')")
+    public ExternalResourceAdminService.SkillImportResult republishSkill(@PathVariable long id, Authentication auth,
+            jakarta.servlet.http.HttpServletRequest request) {
+        long actor=(Long)auth.getPrincipal();
+        queue.requireHumanSuperAdmin(actor);
+        return publication.publishSkillManually(id,actor,request.getRequestId());
+    }
+
     @GetMapping("/external-auto-publish-failures")
     public List<Map<String,Object>> failures(@RequestParam(defaultValue="0") int page,
             @RequestParam(defaultValue="30") int size) {
