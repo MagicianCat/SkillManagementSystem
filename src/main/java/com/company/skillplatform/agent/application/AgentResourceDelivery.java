@@ -66,6 +66,7 @@ public class AgentResourceDelivery {
             var card=new LinkedHashMap<String,Object>();
             card.put("itemId",itemId);
             card.put("type",candidate.kind());
+            if("ASDM-TOOL".equals(candidate.kind())) card.put("assetId",candidate.id());
             card.put("title",candidate.title());
             card.put("versionId",candidate.version());
             card.put("purpose",selection.purpose());
@@ -138,7 +139,26 @@ public class AgentResourceDelivery {
         return references;
     }
 
-    public Optional<Map> result(String run) { return read(run,"delivery","DIRECT_RESOURCE_RESULT",Map.class); }
+    public Optional<Map> result(String run) {
+        return read(run,"delivery","DIRECT_RESOURCE_RESULT",Map.class).map(result -> {
+            if (result.get("items") instanceof List<?> items) {
+                for (Object item : items) {
+                    if (item instanceof Map<?,?> card && "ASDM-TOOL".equals(card.get("type"))
+                            && !card.containsKey("assetId") && card.get("itemId") instanceof String itemId) {
+                        restoreAsdmAssetId(run,itemId,card);
+                    }
+                }
+            }
+            return result;
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    private void restoreAsdmAssetId(String run,String itemId,Map<?,?> card) {
+        read(run,itemId,"DIRECT_RESOURCE_ITEM",Candidate.class)
+                .filter(candidate -> "ASDM-TOOL".equals(candidate.kind()))
+                .ifPresent(candidate -> ((Map<String,Object>) card).put("assetId",candidate.id()));
+    }
 
     List<Map<String,Object>> skillRecommendations(String run) {
         var cards=new ArrayList<Map<String,Object>>();
