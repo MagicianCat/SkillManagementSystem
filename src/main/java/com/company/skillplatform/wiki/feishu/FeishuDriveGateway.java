@@ -172,15 +172,28 @@ public class FeishuDriveGateway {
     }
 
     public Uploaded uploadMarkdown(long actor, String folder, String name, byte[] bytes) {
-        require(access(actor).canUploadFile(), "FEISHU_AUTH_REQUIRED", "缺少飞书文件上传权限");
         if (bytes.length > MAX_FILE_BYTES) throw error("FEISHU_DOCUMENT_CONVERT_FAILED", "Markdown 文件过大", HttpStatus.BAD_REQUEST);
+        return uploadFile(actor, folder, name, bytes, "text/markdown");
+    }
+
+    static void validateFileName(String name) {
+        if (name == null || name.isBlank() || name.length() > 250
+                || name.codePoints().anyMatch(Character::isISOControl)
+                || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) {
+            throw error("FEISHU_FILE_NAME_INVALID", "文件名无效", HttpStatus.BAD_REQUEST);
+        }
+    }
+
+    public Uploaded uploadFile(long actor, String folder, String name, byte[] bytes, String contentType) {
+        validateFileName(name);
+        require(access(actor).canUploadFile(), "FEISHU_AUTH_REQUIRED", "缺少飞书文件上传权限");
         String parent = folder == null || folder.isBlank() ? root(actor) : validToken(folder);
         String boundary = "----wiki-feishu-" + java.util.UUID.randomUUID();
         try {
             ByteArrayOutputStream body = new ByteArrayOutputStream();
             for (String[] field : new String[][]{{"file_name", name}, {"parent_type", "explorer"}, {"parent_node", parent}, {"size", String.valueOf(bytes.length)}})
                 body.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + field[0] + "\"\r\n\r\n" + field[1] + "\r\n").getBytes(StandardCharsets.UTF_8));
-            body.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"wiki.md\"\r\nContent-Type: text/markdown\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            body.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + ("text/markdown".equals(contentType) ? "wiki.md" : "upload") + "\"\r\nContent-Type: " + contentType + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
             body.write(bytes); body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
             HttpRequest request = HttpRequest.newBuilder(URI.create(base + "/drive/v1/files/upload_all"))
                     .timeout(Duration.ofSeconds(60)).header("Authorization", "Bearer " + userToken(actor))
@@ -191,6 +204,10 @@ public class FeishuDriveGateway {
             if (id.isBlank()) throw error("FEISHU_REMOTE_RESULT_UNCERTAIN", "飞书上传结果不明确，请人工核对", HttpStatus.BAD_GATEWAY);
             return new Uploaded(id, "https://feishu.cn/file/" + id);
         } catch (BusinessException ex) { throw ex; }
+        catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw error("FEISHU_REMOTE_RESULT_UNCERTAIN", "飞书上传结果不明确，请人工核对", HttpStatus.CONFLICT);
+        }
         catch (Exception ex) { throw error("FEISHU_REMOTE_RESULT_UNCERTAIN", "飞书上传结果不明确，请人工核对", HttpStatus.CONFLICT); }
     }
 

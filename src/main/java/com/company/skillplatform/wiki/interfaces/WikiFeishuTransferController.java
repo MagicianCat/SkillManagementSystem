@@ -2,7 +2,11 @@ package com.company.skillplatform.wiki.interfaces;
 
 import com.company.skillplatform.wiki.feishu.WikiFeishuTransferService;
 import com.company.skillplatform.wiki.feishu.FeishuDriveGateway;
+import com.company.skillplatform.common.application.BusinessException;
+import java.io.IOException;
 import java.util.Map;
+import org.springframework.http.MediaType;
+import org.springframework.web.multipart.MultipartFile;
 import org.springframework.security.core.Authentication;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
@@ -21,6 +25,18 @@ public class WikiFeishuTransferController {
     @GetMapping("/feishu/drive/search") public com.fasterxml.jackson.databind.JsonNode search(@RequestParam String keyword, Authentication a) {
         return service.search(actor(a), keyword);
     }
+    @PostMapping(value = "/feishu/drive/files:upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @ResponseStatus(HttpStatus.CREATED)
+    public WikiFeishuTransferService.LocalUpload upload(@RequestPart("file") MultipartFile file,
+            @RequestParam String fileName, @RequestParam(required = false) String folderToken,
+            Authentication authentication) throws IOException {
+        if (file.isEmpty() || file.getSize() > 20_000_000) {
+            throw new BusinessException("FEISHU_UPLOAD_SIZE_INVALID", "文件大小须大于 0 且不超过 20 MB",
+                    HttpStatus.BAD_REQUEST);
+        }
+        return service.uploadLocalFile(actor(authentication), folderToken, fileName, file.getBytes());
+    }
+
     public record UrlRequest(String url) {}
     @PostMapping("/feishu/documents:resolve") public FeishuDriveGateway.Resolved resolve(@RequestBody UrlRequest request, Authentication a) {
         return service.resolveUrl(actor(a), request.url());

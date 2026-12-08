@@ -11,6 +11,8 @@ import com.company.skillplatform.wiki.domain.WikiKnowledgeCategory;
 import jakarta.persistence.EntityManager;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.sql.Statement;
@@ -72,6 +74,52 @@ public class WikiFeishuTransferService {
     public record JobAccepted(long jobId, String status) {}
     public record Preview(String title, String type, String excerpt, List<String> warnings) {}
     public record EditableContent(String title, String type, String markdownContent, List<String> warnings) {}
+
+    public record LocalUpload(String token, String url, String type, String fallbackReason) {}
+
+    public LocalUpload uploadLocalFile(long actor, String folder, String name, byte[] content) {
+        FeishuDriveGateway.validateFileName(name);
+        if (!name.toLowerCase(java.util.Locale.ROOT).endsWith(".md")) {
+            return uploadAttachment(actor, folder, name, content, null);
+        }
+
+        String markdown;
+        try {
+            markdown = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(content)).toString();
+        } catch (CharacterCodingException ex) {
+            return uploadAttachment(actor, folder, name, content, "Markdown 文件不是有效的 UTF-8");
+        }
+        if (markdown.startsWith("\uFEFF")) markdown = markdown.substring(1);
+
+        try {
+            for (var step : docxWriter.parse(markdown)) {
+                if (step instanceof FeishuMarkdownDocxWriter.TableStep table
+                        && (table.rows().size() > 9 || table.rows().get(0).size() > 9)) {
+                    return uploadAttachment(actor, folder, name, content, "Markdown 表格超过飞书单次创建支持的尺寸");
+                }
+            }
+        } catch (BusinessException ex) {
+            if (!"FEISHU_DOCUMENT_CONVERT_FAILED".equals(ex.getCode())) throw ex;
+            return uploadAttachment(actor, folder, name, content, ex.getMessage());
+        }
+
+        String title = name.substring(0, name.length() - 3).trim();
+        String token = drive.createDocx(actor, folder, title.isEmpty() ? name : title);
+        String url = "https://feishu.cn/docx/" + token;
+        try {
+            docxWriter.replace(actor, token, markdown);
+        } catch (RuntimeException ex) {
+            log.warn("Feishu DOCX content write failed for local upload actor={}", actor, ex);
+            throw bad("FEISHU_DOCX_WRITE_INCOMPLETE", "飞书文档已创建，但正文写入未完成，请核对 " + url,
+                    HttpStatus.BAD_GATEWAY);
+        }
+        return new LocalUpload(token, url, "DOCX", null);
+    }
+
+    private LocalUpload uploadAttachment(long actor, String folder, String name, byte[] content, String reason) {
+        var uploaded = drive.uploadFile(actor, folder, name, content, "application/octet-stream");
+        return new LocalUpload(uploaded.token(), uploaded.url(), "FILE", reason);
+    }
 
     public FeishuDriveGateway.Access access(long actor) { return drive.access(actor); }
     public String root(long actor) { return drive.root(actor); }
