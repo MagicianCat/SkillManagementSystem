@@ -32,7 +32,7 @@ public class KnowledgeIndexService {
             List<KnowledgeDocument> sources=new java.util.ArrayList<>();
             if(document.getTeamId()!=null) sources.add(new KnowledgeDocument(documentId,revision.getRevisionNo(),revision.getContentSha256(),document.getTitle(),document.getTeamId(),false,document.getStatus(),keys,stages,revision.getMarkdownContent(),document.getKnowledgeCategory().name()));
             WikiPromotionStore.PlatformSnapshot approved=promotionStore==null?null:promotionStore.platform(documentId);
-            if(document.isPlatformVisible()&&approved!=null){
+            if(document.isExternalPlatformVisible()&&approved!=null){
                 List<String> approvedKeys=promotionStore.platformSkills(documentId).stream().map(WikiPromotionStore.PlatformSkillLink::skillKey).toList();
                 sources.add(new KnowledgeDocument(documentId,approved.revisionNo(),sha256(approved.markdownContent()),approved.title(),document.getTeamId(),true,document.getStatus(),approvedKeys,List.of(),approved.markdownContent(),approved.knowledgeCategory()));
             }

@@ -248,9 +248,11 @@ class WikiDocumentServiceTest {
         var root=wikiNode(10L,"目录",true,null);
         var publicChild=wikiNode(11L,"公开文档",true,null);
         var privateChild=wikiNode(12L,"私有文档",false,7L);
+        var withdrawnChild=wikiNode(13L,"已下架外部文档",true,null);
+        when(withdrawnChild.isExternalPlatformVisible()).thenReturn(false);
         when(documents.findById(10L)).thenReturn(Optional.of(root));
         when(documents.findByParentIdAndStatusOrderByIdAsc(10L,"ACTIVE")).thenReturn(List.of(
-                publicChild,privateChild));
+                publicChild,privateChild,withdrawnChild));
         SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(9L,null,
                 List.of(new SimpleGrantedAuthority("admin:identity"))));
         var service=new WikiDocumentService(documents,mock(WikiDocumentRevisionRepository.class),mock(WikiDocumentSkillRepository.class),
@@ -267,6 +269,7 @@ class WikiDocumentServiceTest {
         var document=mock(WikiDocumentEntity.class);
         when(document.getId()).thenReturn(id);when(document.getTitle()).thenReturn(title);
         when(document.getStatus()).thenReturn("ACTIVE");when(document.isPlatformVisible()).thenReturn(publicVisible);
+        when(document.isExternalPlatformVisible()).thenReturn(publicVisible);
         when(document.getTeamId()).thenReturn(teamId);
         return document;
     }

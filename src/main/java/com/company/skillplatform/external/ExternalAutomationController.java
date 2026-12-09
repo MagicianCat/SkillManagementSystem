@@ -28,6 +28,36 @@ class ExternalAutomationController {
         this.db=db;this.queue=queue;this.batches=batches;this.admin=admin;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired private ExternalResourceAvailabilityService availability;
+
+    @PostMapping("/external-resources/{id}:reconcile")
+    public Map<String,Object> reconcile(@PathVariable long id,@RequestParam(defaultValue="false") boolean republishDocument,
+            Authentication auth,jakarta.servlet.http.HttpServletRequest request) {
+        long actor=(Long)auth.getPrincipal();
+        queue.requireHumanSuperAdmin(actor);
+        availability.repair(id,republishDocument,actor,request.getRequestId());
+        return Map.of("resourceId",id,"status","ACCEPTED");
+    }
+
+    @GetMapping("/external-role-resource-snapshots")
+    public List<Map<String,Object>> snapshots(@RequestParam long roleId,@RequestParam(defaultValue="0") int page,
+            @RequestParam(defaultValue="30") int size) {
+        int limit=Math.max(1,Math.min(size,100));
+        return db.queryForList("""
+                SELECT * FROM external_role_resource_snapshot
+                WHERE role_id=? ORDER BY generation DESC LIMIT ? OFFSET ?
+                """,roleId,limit,(long)Math.max(page,0)*limit);
+    }
+
+    @GetMapping("/external-role-resource-snapshots/{id}")
+    public Map<String,Object> snapshot(@PathVariable long id) {
+        var snapshot=db.queryForList("SELECT * FROM external_role_resource_snapshot WHERE id=?",id).stream().findFirst()
+                .orElseThrow(() -> new com.company.skillplatform.common.application.BusinessException(
+                        "EXTERNAL_SNAPSHOT_NOT_FOUND","角色资源快照不存在",org.springframework.http.HttpStatus.NOT_FOUND));
+        return Map.of("snapshot",snapshot,"items",db.queryForList(
+                "SELECT * FROM external_role_resource_snapshot_item WHERE snapshot_id=? ORDER BY ordinal",id));
+    }
+
     @GetMapping("/external-auto-publish-jobs")
     public List<Map<String,Object>> jobs(@RequestParam(required=false) String sourceSystem,
             @RequestParam(required=false) Long roleId,@RequestParam(required=false) String type,

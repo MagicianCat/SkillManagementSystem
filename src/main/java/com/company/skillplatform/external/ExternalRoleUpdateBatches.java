@@ -209,11 +209,20 @@ class ExternalRoleUpdateBatches {
     private void freeze(long id) {
         var batch = db.queryForMap("SELECT * FROM external_role_update_batch WHERE id=? FOR UPDATE",id);
         if (!"SEALED".equals(batch.get("status"))) return;
+        var snapshots = db.queryForList("""
+                SELECT s.* FROM external_role_resource_snapshot s JOIN external_role_update_request q ON q.id=s.batch_request_id
+                WHERE q.batch_id=? ORDER BY s.id
+                """,id);
+        if (snapshots.stream().anyMatch(row -> "RECEIVING".equals(row.get("status")))) return;
+        var applied=snapshots.stream().filter(row -> "APPLIED".equals(row.get("status"))).toList();
+        long added=applied.stream().mapToLong(row -> number(row,"added_count")).sum();
+        long restored=applied.stream().mapToLong(row -> number(row,"reactivated_count")).sum();
+        long removed=applied.stream().mapToLong(row -> number(row,"inactivated_count")).sum();
         var rows = items(id);
         if (rows.stream().anyMatch(r -> "PENDING".equals(r.get("receiveStatus")) ||
                 List.of("PENDING","RUNNING","RETRY_WAIT").contains(Objects.toString(r.get("publishStatus"),"")))) return;
         var changed = rows.stream().filter(r -> !"UNCHANGED".equals(r.get("receiveStatus"))).toList();
-        if (changed.isEmpty() && !Boolean.TRUE.equals(batch.get("role_changed"))) {
+        if (changed.isEmpty() && added+restored+removed==0 && !Boolean.TRUE.equals(batch.get("role_changed"))) {
             db.update("UPDATE external_role_update_batch SET status='SKIPPED',completed_at=NOW(3) WHERE id=?", id);
             return;
         }
@@ -240,10 +249,15 @@ class ExternalRoleUpdateBatches {
                 : failures.isEmpty() ? "SUCCEEDED" : "PARTIAL";
         if (failures.isEmpty() && !latest.isEmpty() && latest.values().stream()
                 .allMatch(row->"SUPERSEDED".equals(row.get("publishStatus")))) outcome="SUPERSEDED";
-        Map<String,Object> summary = Map.of("batchId",id,"total",latest.size(),"failures",failures.size(),
+        Map<String,Object> summary = new LinkedHashMap<>(Map.of("batchId",id,"total",latest.size(),"failures",failures.size(),
                 "failedResources",failedResources,"outcome",outcome,"counts",counts,
                 "details",display.stream().limit(details).toList(),"roleChanged",Boolean.TRUE.equals(batch.get("role_changed")),
-                "remaining",Math.max(0,display.size()-details));
+                "remaining",Math.max(0,display.size()-details)));
+        summary.put("associationAdded",added);
+        summary.put("associationRestored",restored);
+        summary.put("associationRemoved",removed);
+        summary.put("contentUpdated",rows.stream().filter(row -> "UPDATED".equals(row.get("receiveStatus"))).count());
+        summary.put("contentUnchanged",rows.stream().filter(row -> "UNCHANGED".equals(row.get("receiveStatus"))).count());
         db.update("UPDATE external_role_update_batch SET status='READY',summary_json=?,completed_at=NOW(3) WHERE id=?",
                 queue.encode(Map.of("overview",summary,"items",rows)),id);
         if (cardEnabled) db.update("""

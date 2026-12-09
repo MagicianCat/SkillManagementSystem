@@ -19,6 +19,7 @@ import static com.company.skillplatform.external.ExternalAutoPublishQueue.number
 @Service
 class ExternalAutoPublishHandler {
     private final JdbcTemplate db;
+    @org.springframework.beans.factory.annotation.Autowired private ExternalResourceAvailabilityService availability;
     private final ExternalResourceAdminService imports;
     private final DevelopmentStageCatalogService stages;
     private final SkillService skills;
@@ -51,6 +52,9 @@ class ExternalAutoPublishHandler {
     @org.springframework.transaction.annotation.Transactional
     public ExternalResourceAdminService.SkillImportResult publishSkillManually(long version,long actor,String requestId) {
         imports.requireCurrentVersion(version,"SKILL");
+        if (!Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM external_resource WHERE current_version_id=? AND availability_status='ACTIVE')
+                """,Boolean.class,version))) throw conflict("该 Skill 没有关联启用的角色，不能发布");
         var resource=db.queryForMap("""
                 SELECT r.id AS resource_id,r.desired_generation AS generation,r.name,r.description,r.development_stage,
                        r.sub_stage_key,v.sha256,v.external_version
@@ -271,15 +275,15 @@ class ExternalAutoPublishHandler {
                 SELECT r.id,r.name,j.status,MIN(s.id) AS skill_id
                 FROM external_role_resource document_role
                 JOIN external_role role ON role.id=document_role.role_id AND role.status='ACTIVE'
-                JOIN external_role_resource skill_role ON skill_role.role_id=role.id
-                JOIN external_resource r ON r.id=skill_role.resource_id AND r.resource_type='SKILL'
+                JOIN external_role_resource skill_role ON skill_role.role_id=role.id AND skill_role.status='ACTIVE'
+                JOIN external_resource r ON r.id=skill_role.resource_id AND r.resource_type='SKILL' AND r.availability_status='ACTIVE'
                 LEFT JOIN external_auto_publish_job j ON j.resource_id=r.id AND j.generation=r.desired_generation
                 LEFT JOIN external_import_record i ON i.resource_version_id=r.current_version_id
                   AND i.target_type='SKILL' AND i.result='SUCCESS'
                 LEFT JOIN skill_version v ON v.id=i.draft_version_id AND v.lifecycle_status='PUBLISHED'
                 LEFT JOIN skill s ON s.id=i.target_id AND s.latest_published_version_id=v.id
                   AND s.latest_platform_approved_version_id=v.id AND s.scope_type='PLATFORM' AND s.status='ACTIVE'
-                WHERE document_role.resource_id=?
+                WHERE document_role.resource_id=? AND document_role.status='ACTIVE'
                 GROUP BY r.id,r.name,j.status ORDER BY r.id
                 """,job.get("resource_id"));
         if (resources.stream().anyMatch(row->List.of("PENDING","RUNNING","RETRY_WAIT")
@@ -312,7 +316,7 @@ class ExternalAutoPublishHandler {
                 WHERE b.resource_id=? AND b.target_type='WIKI' AND b.sync_status<>'MISSING_IN_PACKAGE'
                   AND NOT EXISTS (SELECT 1 FROM external_auto_publish_item i WHERE i.job_id=? AND i.item_key=b.item_key)
                 """,resource,jobId);
-        if (updated>0 || inserted>0) roleMetadata.enqueueForResource(resource);
+        if (updated>0 || inserted>0) availability.refreshTargets(resource);
     }
 
     private String historicalWikiDigest(long resource, long wikiId, String path) {

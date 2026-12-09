@@ -107,7 +107,8 @@ public class WikiDocumentService {
     private PageResponse<DocumentView> search(Long userId, Long teamId, String skillKey, String keyword,
                                               String knowledgeCategory, Pageable pageable, boolean documentsOnly) {
         WikiKnowledgeCategory category = WikiKnowledgeCategory.parse(knowledgeCategory, null);
-        Specification<WikiDocumentEntity> spec = visibility(userId);
+        Specification<WikiDocumentEntity> spec = visibility(userId).and((root, q, cb) ->
+                cb.or(cb.isTrue(root.get("externalPlatformActive")), cb.isNotNull(root.get("teamId"))));
         if(documentsOnly)spec=spec.and(excludeAsdmPackages());
         Set<Long> visibleTeamIds = members.findByUserId(userId).stream().filter(m -> "ACTIVE".equals(m.getStatus()) && "ACTIVE".equals(m.getTeam().getStatus())).map(m -> m.getTeam().getId()).collect(Collectors.toSet());
         if (teamId != null) spec = spec.and((root, q, cb) -> cb.equal(root.get("teamId"), teamId));
@@ -167,7 +168,7 @@ public class WikiDocumentService {
             if (keyword != null && !keyword.isBlank())
                 conditions.add(cb.like(cb.lower(snapshot.get("approvedTitle")), "%" + keyword.trim().toLowerCase(Locale.ROOT) + "%"));
             snapshotIds.select(snapshot.get("documentId")).where(conditions.toArray(jakarta.persistence.criteria.Predicate[]::new));
-            return cb.and(cb.equal(root.get("status"), "ACTIVE"), cb.isTrue(root.get("platformVisible")), cb.exists(snapshotIds));
+            return cb.and(cb.equal(root.get("status"), "ACTIVE"), cb.isTrue(root.get("platformVisible")),cb.isTrue(root.get("externalPlatformActive")), cb.exists(snapshotIds));
         };
         if (skillKey != null && !skillKey.isBlank()) {
             List<Long> publicIds = promotionStore == null ? List.of() : promotionStore.publicDocumentIdsForSkillKey(skillKey);
@@ -210,7 +211,7 @@ public class WikiDocumentService {
     @Transactional(readOnly = true)
     public DescendantDirectory visibleDescendants(Long parentId, Long userId, boolean platformOnly, int requestedDepth, int requestedLimit) {
         WikiDocumentEntity parent = visibleDocument(parentId, userId);
-        if (platformOnly && !parent.isPlatformVisible()) throw error("WIKI_DOCUMENT_NOT_FOUND", "Wiki document not found", HttpStatus.NOT_FOUND);
+        if (platformOnly && !parent.isExternalPlatformVisible()) throw error("WIKI_DOCUMENT_NOT_FOUND", "Wiki document not found", HttpStatus.NOT_FOUND);
         int maxDepth = Math.min(Math.max(requestedDepth, 1), 3);
         int maxItems = Math.min(Math.max(requestedLimit, 1), 20);
         boolean admin = !platformOnly && isAdmin();
@@ -227,7 +228,7 @@ public class WikiDocumentService {
                     ? promotionStore.platformChildren(node.id()).stream().map(documents::findById).flatMap(Optional::stream).toList()
                     : documents.findByParentIdAndStatusOrderByIdAsc(node.id(), "ACTIVE");
             for (WikiDocumentEntity child : children) {
-                if (!child.isPlatformVisible() && (platformOnly || (!admin && !teamIds.contains(child.getTeamId())))) continue;
+                if (!child.isExternalPlatformVisible() && (platformOnly || (!admin && !teamIds.contains(child.getTeamId())))) continue;
                 if (!visited.add(child.getId())) continue;
                 if (node.depth() >= maxDepth || found.size() >= maxItems) return new DescendantDirectory(List.copyOf(found), true);
                 int depth = node.depth() + 1;
@@ -271,13 +272,13 @@ public class WikiDocumentService {
     @Transactional(readOnly = true)
     public DocumentView get(Long id, Long userId, boolean platformOnly) {
         WikiDocumentEntity document = visibleDocument(id, userId);
-        if (platformOnly && !document.isPlatformVisible()) throw error("WIKI_DOCUMENT_NOT_FOUND", "Wiki document not found", HttpStatus.NOT_FOUND);
+        if (platformOnly && !document.isExternalPlatformVisible()) throw error("WIKI_DOCUMENT_NOT_FOUND", "Wiki document not found", HttpStatus.NOT_FOUND);
         return view(document, platformOnly);
     }
     @Transactional(readOnly = true)
     public WikiPromotionStore.PublicationIndexStatus indexStatus(Long id, Long userId) {
         WikiDocumentEntity document = visibleDocument(id, userId);
-        if (!document.isPlatformVisible() || promotionStore == null) throw error("WIKI_PUBLICATION_NOT_FOUND", "Wiki is not published", HttpStatus.NOT_FOUND);
+        if (!document.isExternalPlatformVisible() || promotionStore == null) throw error("WIKI_PUBLICATION_NOT_FOUND", "Wiki is not published", HttpStatus.NOT_FOUND);
         Long publicationId = promotionStore.platformPublicationId(id);
         if (publicationId == null) return promotionStore.legacyIndexStatus(id);
         var status = promotionStore.publicationIndexStatus(publicationId);
@@ -464,13 +465,13 @@ public class WikiDocumentService {
             var active = cb.equal(root.get("status"), "ACTIVE");
             var approved = q.subquery(Long.class); var snapshot = approved.from(WikiPlatformSnapshotEntity.class);
             approved.select(snapshot.get("documentId"));
-            var published = cb.and(cb.isTrue(root.get("platformVisible")), root.get("id").in(approved));
+            var published = cb.and(cb.isTrue(root.get("platformVisible")),cb.isTrue(root.get("externalPlatformActive")), root.get("id").in(approved));
             if (teamIds.isEmpty()) return cb.and(active, published);
             return cb.and(active, cb.or(published, root.get("teamId").in(teamIds)));
         };
     }
     private WikiDocumentEntity visibleDocument(Long id, Long userId) { return documents.findById(id).filter(d -> "ACTIVE".equals(d.getStatus())).filter(d -> isVisible(d, userId)).orElseThrow(() -> error("WIKI_DOCUMENT_NOT_FOUND", "Wiki document not found", HttpStatus.NOT_FOUND)); }
-    private boolean isVisible(WikiDocumentEntity d, Long userId) { return isAdmin() || isActiveMember(d.getTeamId(), userId) || d.isPlatformVisible() && (promotionStore == null || promotionStore.platform(d.getId()) != null); }
+    private boolean isVisible(WikiDocumentEntity d, Long userId) { return isAdmin() || isActiveMember(d.getTeamId(), userId) || d.isExternalPlatformVisible() && (promotionStore == null || promotionStore.platform(d.getId()) != null); }
     private WikiDocumentEntity editable(Long id, Long userId) { WikiDocumentEntity d = visibleDocument(id, userId); if (d.getTeamId() != null && d.isPlatformVisible() && (promotionStore == null || promotionStore.platform(id) == null)) throw error("WIKI_PLATFORM_SNAPSHOT_REQUIRED", "Published Wiki editing requires an approved platform snapshot", HttpStatus.CONFLICT); if (!canEdit(d, userId)) throw error("WIKI_EDIT_FORBIDDEN", "You cannot edit this Wiki document", HttpStatus.FORBIDDEN); return d; }
     private List<SkillEntity> selectedSkills(List<Long> ids, boolean allowEmpty) {
         if (ids == null || ids.isEmpty()) {

@@ -351,7 +351,7 @@ public class AsdmToolImportService {
     }
 
     public Map<String,Object> asset(long id) {
-        List<Map<String,Object>> rows=db.queryForList("SELECT a.id,a.filename,a.size_bytes sizeBytes,a.object_key objectKey,a.status,d.title wikiTitle,d.status wikiStatus,d.platform_visible platformVisible FROM external_asdm_tool_asset a JOIN wiki_document d ON d.id=a.wiki_document_id WHERE a.id=?",id);
+        List<Map<String,Object>> rows=db.queryForList("SELECT a.id,a.filename,a.size_bytes sizeBytes,a.object_key objectKey,a.status,d.title wikiTitle,d.status wikiStatus,d.platform_visible platformVisible FROM external_asdm_tool_asset a JOIN wiki_document d ON d.id=a.wiki_document_id JOIN external_resource r ON r.id=a.resource_id AND r.availability_status='ACTIVE' AND r.resource_type='ASDM-TOOL' WHERE d.external_platform_active=1 AND a.id=?",id);
         if (rows.isEmpty() || !"READY".equals(rows.get(0).get("status")) || !"ACTIVE".equals(rows.get(0).get("wikiStatus")) || !Boolean.TRUE.equals(rows.get(0).get("platformVisible")))
             throw error("ASDM_ASSET_NOT_FOUND","ASDM 工具包不可用",HttpStatus.NOT_FOUND);
         return rows.get(0);
@@ -365,8 +365,10 @@ public class AsdmToolImportService {
         }
     }
     private void requireCurrent(Map<String,Object> source,long versionId,boolean lock) {
-        var current=db.queryForMap("SELECT resource_type,current_version_id,desired_generation FROM external_resource WHERE id=?"
+        var current=db.queryForMap("SELECT resource_type,current_version_id,desired_generation,availability_status FROM external_resource WHERE id=?"
                 +(lock?" FOR UPDATE":""),source.get("resource_id"));
+        if (!"ACTIVE".equals(current.get("availability_status")))
+            throw error("EXTERNAL_RESOURCE_WITHDRAWN","ASDM 资源已下架",HttpStatus.CONFLICT);
         if (!"ASDM-TOOL".equals(current.get("resource_type")) || !versionIdEquals(current.get("current_version_id"),versionId)
                 || !Objects.equals(current.get("desired_generation"),source.get("desired_generation")))
             throw error("ASDM_OLD_VERSION_NOT_CURRENT","只能处理当前外部资源版本，请刷新",HttpStatus.CONFLICT);

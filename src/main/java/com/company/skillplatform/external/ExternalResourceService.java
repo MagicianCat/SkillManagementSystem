@@ -37,6 +37,9 @@ public class ExternalResourceService {
     private final long maxInnerBytes;
     @org.springframework.beans.factory.annotation.Autowired
     private com.company.skillplatform.knowledge.application.KnowledgeRoleMetadataSync roleMetadataSync;
+    @org.springframework.beans.factory.annotation.Autowired private ExternalRoleResourceSnapshotService snapshots;
+    @org.springframework.beans.factory.annotation.Autowired private io.micrometer.core.instrument.MeterRegistry metrics;
+    @org.springframework.beans.factory.annotation.Autowired private com.company.skillplatform.version.application.ZipSecurityValidator skillZip;
     private ExternalRoleCardOutbox cards;
     private ExternalAutoPublishQueue autoQueue;
     private ExternalRoleUpdateBatches batches;
@@ -77,20 +80,23 @@ public class ExternalResourceService {
         List<Success> successes = new ArrayList<>();
         // Role state is committed independently from resource processing, so partial resource
         // failures (or a state-only request with resources=[]) cannot roll it back.
-        RoleReceipt role = roleMetadataSync == null ? new RoleReceipt(persistRole(request),null) : transactions.execute(status -> {
+        RoleReceipt role = roleMetadataSync == null ? new RoleReceipt(persistRole(request),null,null) : transactions.execute(status -> {
             boolean changed = persistRole(request);
             if (changed) roleMetadataSync.enqueueForRole(request.sourceSystem(), request.role().roleId());
             Long batchRequest = batches != null && autoQueue.enabledFor(request.sourceSystem()) ? batches.admit(request,requestId,changed) : null;
-            return new RoleReceipt(changed,batchRequest);
+            return new RoleReceipt(changed,batchRequest,snapshots.begin(request,requestId,batchRequest,changed));
         });
         Long batchRequest = role.batchRequest();
+        var ids = new java.util.HashSet<String>();
         for (int index = 0; index < request.resources().size(); index++) {
             ResourceInput input = request.resources().get(index);
             if (batchRequest != null) batches.keepRequest(batchRequest);
             String resourceId = input == null ? null : input.resourceId();
             String fileKey = input == null ? null : input.fileKey();
             try {
-                Receipt receipt = receive(request, input, files == null ? null : files.getFirst(fileKey), requestId, batchRequest, index);
+                if (role.snapshot()!=null && resourceId!=null && !ids.add(resourceId))
+                    throw new ResourceFailure("DUPLICATE_RESOURCE_ID","角色资源快照包含重复的 resourceId");
+                Receipt receipt = receive(request, input, files == null ? null : files.getFirst(fileKey), requestId, batchRequest, index, role.snapshot());
                 switch (receipt.status()) {
                     case "CREATED" -> created++;
                     case "UPDATED" -> updated++;
@@ -100,18 +106,21 @@ public class ExternalResourceService {
             } catch (ResourceFailure ex) {
                 failures.add(new Failure(resourceId, fileKey, ex.code, ex.getMessage()));
                 recordFailure(batchRequest, index, ex.code, ex.getMessage());
+                if (role.snapshot()!=null) snapshots.failed(role.snapshot(),index,ex.code,ex.getMessage());
             } catch (Exception ex) {
                 log.error("event=external.resource.push.failed requestId={} source={} resourceId={}", requestId, request.sourceSystem(), resourceId, ex);
                 failures.add(new Failure(resourceId, fileKey, "STORAGE_ERROR", "资源保存失败，请重试"));
                 recordFailure(batchRequest, index, "STORAGE_ERROR", "资源保存失败，请重试");
+                if (role.snapshot()!=null) snapshots.failed(role.snapshot(),index,"STORAGE_ERROR","资源保存失败，请重试");
             }
         }
+        boolean membershipChanged = role.snapshot()!=null && Boolean.TRUE.equals(transactions.execute(tx -> snapshots.complete(role.snapshot())));
         PushResult result=new PushResult(request.resources().size(), created, updated, unchanged, failures.size(), failures, successes, requestId);
         if (batchRequest != null) {
             try { batches.completeRequest(batchRequest); }
             catch (RuntimeException ex) { log.error("event=external.receive.complete_failed requestRow={}",batchRequest,ex); }
         }
-        if(cards!=null && (autoQueue == null || !autoQueue.enabledFor(request.sourceSystem())) && (role.changed() || created>0 || updated>0)) {
+        if(cards!=null && (autoQueue == null || !autoQueue.enabledFor(request.sourceSystem())) && (role.changed() || membershipChanged || created>0 || updated>0)) {
             try { cards.capture(request,result); }
             catch(RuntimeException ex) { log.error("event=external.role.card.capture_failed requestId={}",requestId,ex); }
         }
@@ -125,7 +134,7 @@ public class ExternalResourceService {
     }
 
     private Receipt receive(PushRequest request, ResourceInput input, MultipartFile file, String requestId,
-            Long batchRequest, int ordinal) throws Exception {
+            Long batchRequest, int ordinal, ExternalRoleResourceSnapshotService.Snapshot snapshot) throws Exception {
         String resourceType = normalizeResourceType(input == null ? null : input.resourceType());
         if (input == null || blank(input.resourceId()) || blank(input.resourceName()) || blank(input.fileKey())
                 || resourceType == null || !List.of("SKILL","DOCUMENT","ASDM-TOOL","RULES","CONTEXT").contains(resourceType)
@@ -177,9 +186,11 @@ public class ExternalResourceService {
                 if (header[0] != 'P' || header[1] != 'K' || !((header[2] == 3 && header[3] == 4) || (header[2] == 5 && header[3] == 6)))
                     throw new ResourceFailure("INVALID_FILE_TYPE", "文件不是 ZIP");
             }
-            if ("ASDM-TOOL".equals(resourceType)) {
-                try { AsdmOuterArchive.inspect(temp, maxInnerBytes); }
-                catch (com.company.skillplatform.common.application.BusinessException ex) { throw new ResourceFailure(ex.getCode(), ex.getMessage()); }
+            try {
+                if ("ASDM-TOOL".equals(resourceType)) AsdmOuterArchive.inspect(temp,maxInnerBytes);
+                else if (snapshot!=null) validateArchive(temp,resourceType);
+            } catch (BusinessException ex) {
+                throw new ResourceFailure(ex.getCode(),ex.getMessage());
             }
             // 接收端只保留完整 JSON 与语义哈希，不解析命令或校验一级分类。
             String commandJson = null, commandHash = null;
@@ -192,27 +203,92 @@ public class ExternalResourceService {
                 commandCount = commands.size();
             }
             String sha = HexFormat.of().formatHex(digest.digest());
-            String objectKey = "external-resources/raw/" + UUID.randomUUID() + ".zip";
+            final String persistedCommandJson = commandJson;
+            final String persistedCommandHash = commandHash;
+            final int persistedCommandCount = commandCount;
+            boolean reuse = snapshot!=null && existingArchive(request,input,resourceType,sha);
+            if (reuse) {
+                String source=request.sourceSystem();
+                metrics.counter("external.resource.dedup.hit","source",source,"type",resourceType).increment();
+                metrics.counter("external.resource.storage.put.skipped","source",source,"type",resourceType).increment();
+                log.debug("event=external.resource.deduplicated requestId={} source={} resourceId={} type={}",
+                        requestId,source,input.resourceId(),resourceType);
+            }
+            String objectKey = reuse ? null : "external-resources/raw/" + UUID.randomUUID() + ".zip";
             boolean uploaded = false;
-            db.update("INSERT INTO external_resource_object_lease(object_key) VALUES(?)",objectKey);
+            if (!reuse) db.update("INSERT INTO external_resource_object_lease(object_key) VALUES(?)",objectKey);
             try {
-                // The original bytes remain untouched; parsing is explicitly deferred to an administrator.
-                uploaded = true; // Also compensate a partially written object when put itself fails.
-                try (InputStream in = Files.newInputStream(temp)) { storage.put(objectKey, in, size, "application/zip"); }
-                final String persistedCommandJson = commandJson;
-                final String persistedCommandHash = commandHash;
-                final int persistedCommandCount = commandCount;
-                return transactions.execute(status -> persist(request, input, resourceType, safeFilename, size, sha, objectKey, stage,
-                        persistedCommandJson, persistedCommandHash, persistedCommandCount, requestId, batchRequest, ordinal));
+                if (!reuse) {
+                    uploaded = true;
+                    try (InputStream in = Files.newInputStream(temp)) { storage.put(objectKey,in,size,"application/zip"); }
+                }
+                return transactions.execute(status -> {
+                    if (snapshot!=null && !snapshots.current(snapshot))
+                        throw new ResourceFailure("SNAPSHOT_SUPERSEDED","角色资源快照已被较新的请求取代");
+                    Receipt receipt=persist(request,input,resourceType,safeFilename,size,sha,objectKey,stage,
+                            persistedCommandJson,persistedCommandHash,persistedCommandCount,requestId,batchRequest,ordinal);
+                    if (snapshot!=null) snapshots.received(snapshot,ordinal,receipt.versionId());
+                    return receipt;
+                });
             } finally {
                 // An unchanged or rejected upload never becomes an orphan; a failed DB transaction is compensated.
-                try {
+                if (!reuse) try {
                     Integer referenced = db.queryForObject("SELECT COUNT(*) FROM external_resource_version WHERE object_key=?", Integer.class, objectKey);
                     if (uploaded && (referenced == null || referenced == 0)) storage.delete(objectKey);
                     db.update("DELETE FROM external_resource_object_lease WHERE object_key=?",objectKey);
                 } catch (Exception ex) { log.warn("event=external.resource.compensation.pending key={}", objectKey, ex); }
             }
         } finally { Files.deleteIfExists(temp); }
+    }
+
+    private void validateArchive(Path archive,String type) {
+        try {
+            if ("SKILL".equals(type)) {
+                skillZip.validate(Files.newInputStream(archive));
+            } else if ("DOCUMENT".equals(type)) {
+                var documents=ExternalResourceAdminService.parseDocumentArchive(archive);
+                if (documents.isEmpty()) throw new ResourceFailure("EMPTY_DOCUMENT_PACKAGE","文档 ZIP 中没有 Markdown");
+                for (byte[] markdown:documents.values()) ExternalResourceAdminService.decodeMarkdown(markdown);
+            } else {
+                try (var zip=org.apache.commons.compress.archivers.zip.ZipFile.builder().setPath(archive).get()) {
+                    var entries=zip.getEntries();
+                    int count=0;
+                    long expanded=0;
+                    while (entries.hasMoreElements()) {
+                        var entry=entries.nextElement();
+                        String name=entry.getName();
+                        if (entry.isUnixSymlink() || name.startsWith("/") || name.contains("\\") ||
+                                name.matches("^[A-Za-z]:.*") || java.util.List.of(name.split("/")).contains("..") ||
+                                name.codePoints().anyMatch(Character::isISOControl))
+                            throw new ResourceFailure("ZIP_PATH_INVALID","ZIP 路径不安全");
+                        if (!zip.canReadEntryData(entry))
+                            throw new ResourceFailure("ZIP_INVALID","ZIP 包含不受支持的条目");
+                        if (++count>2000 || entry.getSize()<0 || (expanded+=entry.getSize())>200L*1024*1024)
+                            throw new ResourceFailure("ZIP_EXPANDED_SIZE_LIMIT","ZIP 条目数量或解压体积超出限制");
+                    }
+                }
+            }
+        } catch (java.io.IOException ex) {
+            throw new ResourceFailure("ZIP_INVALID","ZIP 内容无法解析");
+        }
+    }
+
+    private boolean existingArchive(PushRequest request,ResourceInput input,String type,String hash) {
+        var versions=db.queryForList("""
+                SELECT l.external_version,v.sha256 FROM external_resource r JOIN external_resource_version v ON v.resource_id=r.id
+                LEFT JOIN external_resource_version_label l ON l.version_id=v.id AND l.external_version=?
+                WHERE r.source_system=? AND r.external_resource_id=? AND v.resource_type=?
+                  AND (v.sha256=? OR l.version_id IS NOT NULL)
+                """,input.version(),request.sourceSystem(),input.resourceId(),type,hash);
+        checkVersionConflict(input,hash,versions);
+        return versions.stream().anyMatch(row -> hash.equals(row.get("sha256")));
+    }
+
+    private void checkVersionConflict(ResourceInput input,String sha,List<Map<String,Object>> versions) {
+        for(var version:versions) {
+            if (!blank(input.version()) && input.version().equals(version.get("external_version")) && !sha.equals(version.get("sha256")))
+                throw new ResourceFailure("VERSION_CONTENT_CONFLICT", "同一版本号对应不同文件内容");
+        }
     }
 
     private Receipt persist(PushRequest request, ResourceInput input, String resourceType, String filename, long size, String sha,
@@ -249,14 +325,21 @@ public class ExternalResourceService {
                         (String)previous.get("development_stage"), (String)previous.get("sub_stage_key"));
             }
         }
-        for (var version : versions) {
-            if (!blank(input.version()) && input.version().equals(version.get("external_version")) && !sha.equals(version.get("sha256")))
-                throw new ResourceFailure("VERSION_CONTENT_CONFLICT", "同一版本号对应不同文件内容");
-        }
-        boolean linkChanged = db.update("INSERT IGNORE INTO external_role_resource(role_id,resource_id) VALUES(?,?)", roleId, resourceId)>0;
+        checkVersionConflict(input,sha,versions);
+        if(snapshots!=null && !blank(input.version())) checkVersionConflict(input,sha,db.queryForList("""
+                SELECT l.external_version,v.sha256 FROM external_resource_version_label l
+                JOIN external_resource_version v ON v.id=l.version_id
+                WHERE l.resource_id=? AND l.resource_type=? AND l.external_version=?
+                """,resourceId,resourceType,input.version()));
+        boolean linkChanged = snapshots==null && db.update("INSERT IGNORE INTO external_role_resource(role_id,resource_id) VALUES(?,?)", roleId, resourceId)>0;
         for (Map<String,Object> version : versions) {
             if (sha.equals(version.get("sha256"))) {
                 Long existingVersionId = ((Number)version.get("id")).longValue();
+                if (snapshots!=null) {
+                    rememberLabel(resourceId,resourceType,input.version(),existingVersionId);
+                    db.update("UPDATE external_resource_version SET file_name=?,external_version=COALESCE(NULLIF(?,''),external_version) WHERE id=?",
+                            filename,input.version(),existingVersionId);
+                }
                 boolean sameMetadata = java.util.Objects.equals(effectiveStage.developmentStage(), version.get("development_stage"))
                         && java.util.Objects.equals(effectiveStage.subStageKey(), version.get("sub_stage_key"));
                 if (!sameMetadata) {
@@ -295,8 +378,16 @@ public class ExternalResourceService {
                 """, resourceId, resourceType, input.version(), filename, size, sha, objectKey,
                 effectiveStage.developmentStage(), effectiveStage.subStageKey(), commandJson, commandHash);
         Long versionId = db.queryForObject("SELECT id FROM external_resource_version WHERE object_key=?", Long.class, objectKey);
+        if(snapshots!=null) rememberLabel(resourceId,resourceType,input.version(),versionId);
         return accept(request, input, resourceType, previousType, effectiveStage, sha, resourceId, roleId,
                 versionId, isNew, true, linkChanged, requestId, batchRequest, ordinal);
+    }
+
+    private void rememberLabel(long resource,String type,String label,long version) {
+        if (!blank(label)) db.update("""
+                INSERT INTO external_resource_version_label(resource_id,resource_type,external_version,version_id)
+                VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE version_id=external_resource_version_label.version_id
+                """,resource,type,label,version);
     }
 
     private Receipt accept(PushRequest request, ResourceInput input, String type, String previousType,
@@ -369,7 +460,7 @@ public class ExternalResourceService {
             } catch (Exception ex) { log.warn("event=external.resource.orphan.cleanup_failed key={}",objectKey,ex); }
         }
     }
-    private record RoleReceipt(boolean changed, Long batchRequest) {}
+    private record RoleReceipt(boolean changed, Long batchRequest, ExternalRoleResourceSnapshotService.Snapshot snapshot) {}
     private record Receipt(String status, Long versionId) {}
     public record RoleInput(String roleId, String roleName, String status) {}
     public static final class ResourceInput {

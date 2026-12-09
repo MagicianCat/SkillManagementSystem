@@ -9,13 +9,13 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class ExternalRoleWikiParentService {
-    private static final String FROM = " FROM external_role er JOIN external_role_resource rr ON rr.role_id=er.id " +
-            "JOIN external_resource r ON r.id=rr.resource_id " +
+    private static final String FROM = " FROM external_role er JOIN external_role_resource rr ON rr.role_id=er.id AND rr.status='ACTIVE' " +
+            "JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE' " +
             "JOIN wiki_document d ON d.source_system=r.source_system AND d.source_resource_id=r.external_resource_id " +
             "JOIN wiki_platform_snapshot ps ON ps.document_id=d.id " +
             "JOIN wiki_document_revision rev ON rev.id=ps.approved_revision_id AND rev.document_id=d.id " +
             "LEFT JOIN org_team t ON t.id=d.team_id " +
-            "WHERE er.id=? AND er.status='ACTIVE' AND d.status='ACTIVE' AND d.platform_visible=1 AND NOT EXISTS (SELECT 1 FROM external_publish_binding eb WHERE eb.target_type='WIKI' AND eb.target_id=d.id AND eb.sync_status<>'CURRENT') " +
+            "WHERE er.id=? AND er.status='ACTIVE' AND d.status='ACTIVE' AND d.platform_visible=1 AND d.external_platform_active=1 AND NOT EXISTS (SELECT 1 FROM external_publish_binding eb WHERE eb.target_type='WIKI' AND eb.target_id=d.id AND eb.sync_status<>'CURRENT') " +
             "AND ((r.resource_type='DOCUMENT' AND d.source_entry_path IS NOT NULL AND d.source_entry_path<>'ASDM-TOOL') " +
             "OR (r.resource_type='ASDM-TOOL' AND d.source_entry_path='ASDM-TOOL'))";
     private static final String SELECT = "SELECT DISTINCT d.id,ps.approved_title title,d.team_id,t.team_name,r.resource_type source_type," +

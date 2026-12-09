@@ -139,7 +139,7 @@ public class ExternalRoleCardService {
     }
 
     private void validateVersion(long roleId,Map<String,Object> resource) {
-        Integer valid=db.queryForObject("SELECT COUNT(*) FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id JOIN external_resource_version v ON v.id=r.current_version_id WHERE rr.role_id=? AND r.id=? AND r.current_version_id=? AND r.name=? AND r.description <=> ? AND r.development_stage <=> ? AND r.sub_stage_key <=> ? AND v.asdm_commands_payload_sha256 <=> ?",Integer.class,
+        Integer valid=db.queryForObject("SELECT COUNT(*) FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE' JOIN external_resource_version v ON v.id=r.current_version_id WHERE rr.role_id=? AND rr.status='ACTIVE' AND r.id=? AND r.current_version_id=? AND r.name=? AND r.description <=> ? AND r.development_stage <=> ? AND r.sub_stage_key <=> ? AND v.asdm_commands_payload_sha256 <=> ?",Integer.class,
                 roleId,number(resource.get("resourceId")),number(resource.get("versionId")),resource.get("name"),resource.get("description"),resource.get("developmentStage"),resource.get("subStageKey"),resource.get("commandHash"));
         if(valid==null||valid==0)throw bad("资源已更新，请使用最新卡片");
     }

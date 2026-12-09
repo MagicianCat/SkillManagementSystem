@@ -139,6 +139,10 @@ public class ExternalRoleCardFactory {
             elements.add(markdown("**来源：** "+escape(event.get("source_system"))+"  \n**角色：** "+escape(event.get("role_name"))+"（"+escape(event.get("external_role_id"))+"）"));
             elements.add(markdown("本批资源 "+summary.get("total")+" 项 · 失败记录 "+failures+" 项"
                     +(Boolean.TRUE.equals(summary.get("roleChanged"))?" · 角色已更新（"+event.get("role_status")+"）":"")));
+            if (summary.containsKey("associationAdded"))
+                elements.add(markdown("角色关联：新增 "+summary.get("associationAdded")+" · 恢复 "+
+                        summary.get("associationRestored")+" · 下架 "+summary.get("associationRemoved")+
+                        "\n资源内容：更新 "+summary.get("contentUpdated")+" · 未变化 "+summary.get("contentUnchanged")));
             if (summary.get("counts") instanceof Map<?,?> counts && !counts.isEmpty())
                 elements.add(markdown(counts.entrySet().stream().map(entry->typeLabel(String.valueOf(entry.getKey()))+" "+entry.getValue())
                         .collect(java.util.stream.Collectors.joining(" · "))));

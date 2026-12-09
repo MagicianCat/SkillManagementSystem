@@ -9,8 +9,8 @@ import org.springframework.stereotype.Service;
 @Service
 public class StructuredCatalogService {
     static final String RESOURCES = """
-            FROM external_role er JOIN external_role_resource rr ON rr.role_id=er.id
-            JOIN external_resource r ON r.id=rr.resource_id
+            FROM external_role er JOIN external_role_resource rr ON rr.role_id=er.id AND rr.status='ACTIVE'
+            JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE'
             """;
     static final String WIKI = " JOIN wiki_document d ON "+ExternalWikiRoleResolver.SOURCE_MATCH;
     static final String PLATFORM = """
@@ -24,7 +24,7 @@ public class StructuredCatalogService {
             JOIN skill_version sv ON sv.id=s.latest_published_version_id
             """;
     static final String SKILL_VISIBLE = """
-            r.resource_type='SKILL' AND s.status='ACTIVE' AND s.scope_type='PLATFORM'
+            r.resource_type='SKILL' AND s.status='ACTIVE' AND s.scope_type='PLATFORM' AND s.external_source_active=1
             AND sv.lifecycle_status IN ('PUBLISHED','DEPRECATED')
             AND NOT EXISTS (SELECT 1 FROM external_publish_binding b WHERE b.resource_id=r.id
               AND b.target_type='SKILL' AND (b.sync_status<>'CURRENT' OR b.target_id<>s.id))
@@ -41,7 +41,7 @@ public class StructuredCatalogService {
             JOIN external_asdm_tool_asset a ON a.resource_id=r.id AND a.wiki_document_id=d.id
             """;
     static final String ASDM_VISIBLE = """
-            r.resource_type='ASDM-TOOL' AND a.status='READY' AND d.status='ACTIVE' AND d.platform_visible=1
+            r.resource_type='ASDM-TOOL' AND a.status='READY' AND d.status='ACTIVE' AND d.platform_visible=1 AND d.external_platform_active=1
             AND REGEXP_LIKE(rev.markdown_content,CONCAT('/asdm-tools/download/',a.id,'([^0-9]|$)'))
             """;
     private final NamedParameterJdbcTemplate db;
@@ -117,7 +117,7 @@ public class StructuredCatalogService {
         args.put("limit",size);
         args.put("offset",(long)page*size);
         String query="SELECT DISTINCT a.id,ps.approved_title title,a.resource_version_id versionId,d.id wikiId,a.filename,a.size_bytes sizeBytes "
-                +"FROM external_resource r"+WIKI+ASDM+PLATFORM+" WHERE "+ASDM_VISIBLE+"""
+                +"FROM external_resource r"+WIKI+ASDM+PLATFORM+" WHERE r.availability_status='ACTIVE' AND "+ASDM_VISIBLE+"""
                 AND (:keyword IS NULL OR r.name LIKE :keyword ESCAPE '!' OR ps.approved_title LIKE :keyword ESCAPE '!'
                      OR EXISTS(SELECT 1 FROM external_asdm_command_category cm WHERE cm.asset_id=a.id
                                AND cm.mapping_status='ACTIVE' AND cm.tool_name=:exact))
@@ -129,7 +129,7 @@ public class StructuredCatalogService {
         var labels=new HashMap<Long,List<String>>();
         db.query("""
                 SELECT DISTINCT a.id,er.role_name FROM external_asdm_tool_asset a
-                JOIN external_role_resource rr ON rr.resource_id=a.resource_id
+                JOIN external_role_resource rr ON rr.resource_id=a.resource_id AND rr.status='ACTIVE'
                 JOIN external_role er ON er.id=rr.role_id AND er.status='ACTIVE'
                 WHERE a.id IN (:assets) ORDER BY a.id,er.role_name
                 """,args,(rs,row)->Map.entry(rs.getLong(1),rs.getString(2)))
@@ -182,7 +182,7 @@ public class StructuredCatalogService {
                     SELECT id,title,versionId,audience,category,revisionNo FROM (
                       SELECT entries.*, ROW_NUMBER() OVER(PARTITION BY id ORDER BY audience DESC) rn FROM (
                     """+"SELECT DISTINCT d.id,ps.approved_title title,ps.approved_revision_id versionId,'PLATFORM' audience,ps.approved_knowledge_category category,rev.revision_no revisionNo "
-                    +RESOURCES+WIKI+PLATFORM+where+"r.resource_type='DOCUMENT' AND d.status='ACTIVE' AND d.platform_visible=1 AND (:category IS NULL OR ps.approved_knowledge_category=:category) AND (:parent IS NULL OR ps.approved_parent_id=:parent) AND (:keyword IS NULL OR ps.approved_title LIKE :keyword ESCAPE '!')"
+                    +RESOURCES+WIKI+PLATFORM+where+"r.resource_type='DOCUMENT' AND d.status='ACTIVE' AND d.platform_visible=1 AND d.external_platform_active=1 AND (:category IS NULL OR ps.approved_knowledge_category=:category) AND (:parent IS NULL OR ps.approved_parent_id=:parent) AND (:keyword IS NULL OR ps.approved_title LIKE :keyword ESCAPE '!')"
                     +" UNION ALL SELECT DISTINCT d.id,d.title,d.current_revision_id versionId,'TEAM' audience,d.knowledge_category category,rev.revision_no revisionNo "
                     +RESOURCES+WIKI+" JOIN wiki_document_revision rev ON rev.id=d.current_revision_id AND rev.document_id=d.id "
                     +where+"r.resource_type='DOCUMENT' AND d.status='ACTIVE' AND d.team_id IN (:teams) AND (:category IS NULL OR d.knowledge_category=:category) AND (:parent IS NULL OR d.parent_id=:parent) AND (:keyword IS NULL OR d.title LIKE :keyword ESCAPE '!')"
@@ -198,8 +198,8 @@ public class StructuredCatalogService {
                     """;
             case "RULES","CONTEXT" -> "SELECT DISTINCT r.id,r.name title,raw.id versionId,raw.external_version version,"
                     +"raw.file_name fileName,LEFT(r.description,240) description,rb.role_name roleName "
-                    +"FROM external_role rb JOIN external_role_resource rr ON rr.role_id=rb.id "
-                    +"JOIN external_resource r ON r.id=rr.resource_id "+ARCHIVE
+                    +"FROM external_role rb JOIN external_role_resource rr ON rr.role_id=rb.id AND rr.status='ACTIVE' "
+                    +"JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE' "+ARCHIVE
                     +" WHERE rb.status='ACTIVE' AND rb.id=:role AND r.resource_type=:kind AND "+ARCHIVE_VISIBLE
                     +" AND (:keyword IS NULL OR r.name LIKE :keyword ESCAPE '!' OR raw.file_name LIKE :keyword ESCAPE '!')";
             default -> throw new IllegalArgumentException("Unsupported catalog kind");
@@ -237,7 +237,7 @@ public class StructuredCatalogService {
                     "原始资源已变化或不可访问，请重新查询",org.springframework.http.HttpStatus.CONFLICT);
         return db.queryForList("""
                 SELECT raw.object_key,raw.file_name FROM external_role er JOIN external_role_resource rr ON er.id=rr.role_id
-                JOIN external_resource r ON r.id=rr.resource_id
+                JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE'
                 """+ARCHIVE+" WHERE er.id=:role AND er.status='ACTIVE' AND r.id=:id AND raw.id=:version AND r.resource_type=:kind AND "+ARCHIVE_VISIBLE,
                 Map.of("role",role,"id",id,"version",version,"kind",kind)).stream()
                 .findFirst().orElseThrow(()->new com.company.skillplatform.common.application.BusinessException(

@@ -30,7 +30,7 @@ public class ExternalRoleCardOutbox {
         if(!enabled || !allowed(request.sourceSystem())) return;
         Map<String,Object> role=db.queryForMap("SELECT id,role_name,status FROM external_role WHERE source_system=? AND external_role_id=?",request.sourceSystem(),request.role().roleId());
         long roleId=((Number)role.get("id")).longValue();
-        List<Map<String,Object>> resources=db.queryForList("SELECT r.id resourceId,r.external_resource_id externalResourceId,r.resource_type resourceType,r.name,r.description,r.development_stage developmentStage,r.sub_stage_key subStageKey,r.current_version_id versionId,v.external_version externalVersion,v.asdm_commands_payload_sha256 commandHash FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id JOIN external_resource_version v ON v.id=r.current_version_id WHERE rr.role_id=? ORDER BY r.id",roleId);
+        List<Map<String,Object>> resources=db.queryForList("SELECT r.id resourceId,r.external_resource_id externalResourceId,r.resource_type resourceType,r.name,r.description,r.development_stage developmentStage,r.sub_stage_key subStageKey,r.current_version_id versionId,v.external_version externalVersion,v.asdm_commands_payload_sha256 commandHash FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE' JOIN external_resource_version v ON v.id=r.current_version_id WHERE rr.role_id=? AND rr.status='ACTIVE' ORDER BY r.id",roleId);
         try {
             Map<String,Object> summary=new LinkedHashMap<>();
             summary.put("created",result.created());summary.put("updated",result.updated());summary.put("unchanged",result.unchanged());summary.put("failed",result.failed());

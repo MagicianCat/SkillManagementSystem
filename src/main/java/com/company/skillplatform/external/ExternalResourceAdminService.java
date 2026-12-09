@@ -67,9 +67,16 @@ public class ExternalResourceAdminService {
     }
 
     public List<Map<String,Object>> resources(Long roleId, String type, String keyword, int page, int size) {
-        StringBuilder sql = new StringBuilder("SELECT r.id,r.source_system AS sourceSystem,r.external_resource_id AS externalResourceId,r.resource_type AS resourceType,r.name,r.description,r.development_stage AS developmentStage,r.sub_stage_key AS subStageKey,r.current_version_id AS currentVersionId,r.desired_generation AS desiredGeneration,r.published_generation AS publishedGeneration,                 CASE WHEN r.resource_type IN ('RULES','CONTEXT') THEN 'STORED_ONLY' ELSE COALESCE(j.status,'LEGACY') END AS autoPublishStatus,                 j.id AS autoPublishJobId,j.last_error_code AS lastErrorCode,j.last_error_message AS lastErrorMessage,v.external_version AS externalVersion,v.size_bytes AS sizeBytes,v.received_at AS receivedAt,rr.role_id AS roleId FROM external_resource r JOIN external_role_resource rr ON rr.resource_id=r.id LEFT JOIN external_resource_version v ON v.id=r.current_version_id LEFT JOIN external_auto_publish_job j ON j.resource_id=r.id AND j.generation=r.desired_generation WHERE 1=1");
+        return resources(roleId,type,keyword,page,size,null,null);
+    }
+
+    public List<Map<String,Object>> resources(Long roleId,String type,String keyword,int page,int size,
+            String associationStatus,String availabilityStatus) {
+        StringBuilder sql = new StringBuilder("SELECT r.id,r.source_system AS sourceSystem,r.external_resource_id AS externalResourceId,r.resource_type AS resourceType,r.name,r.description,r.development_stage AS developmentStage,r.sub_stage_key AS subStageKey,r.current_version_id AS currentVersionId,r.desired_generation AS desiredGeneration,r.published_generation AS publishedGeneration,                 CASE WHEN r.resource_type IN ('RULES','CONTEXT') THEN 'STORED_ONLY' ELSE COALESCE(j.status,'LEGACY') END AS autoPublishStatus,                 j.id AS autoPublishJobId,j.last_error_code AS lastErrorCode,j.last_error_message AS lastErrorMessage,v.external_version AS externalVersion,v.size_bytes AS sizeBytes,v.received_at AS receivedAt,rr.role_id AS roleId,rr.status AS associationStatus,r.availability_status AS availabilityStatus,rr.last_seen_at AS lastSeenAt,rr.inactive_at AS inactiveAt FROM external_resource r JOIN external_role_resource rr ON rr.resource_id=r.id LEFT JOIN external_resource_version v ON v.id=r.current_version_id LEFT JOIN external_auto_publish_job j ON j.resource_id=r.id AND j.generation=r.desired_generation WHERE 1=1");
         List<Object> args = new ArrayList<>();
         if (roleId != null) { sql.append(" AND rr.role_id=?"); args.add(roleId); }
+        if (associationStatus!=null && !associationStatus.isBlank()) { sql.append(" AND rr.status=?"); args.add(associationStatus); }
+        if (availabilityStatus!=null && !availabilityStatus.isBlank()) { sql.append(" AND r.availability_status=?"); args.add(availabilityStatus); }
         if (type != null && !type.isBlank()) { sql.append(" AND r.resource_type=?"); args.add(type); }
         if (keyword != null && !keyword.isBlank()) { sql.append(" AND (r.name LIKE ? OR r.external_resource_id LIKE ?)"); args.add("%"+keyword+"%"); args.add("%"+keyword+"%"); }
         sql.append(" ORDER BY r.updated_at DESC LIMIT ? OFFSET ?");
@@ -237,7 +244,7 @@ public class ExternalResourceAdminService {
 
     public Readiness readiness(Long roleId) {
         List<Map<String,Object>> pending = new ArrayList<>(); Set<Long> ids = new LinkedHashSet<>();
-        List<Map<String,Object>> resources=db.queryForList("SELECT r.id,r.name,r.external_resource_id AS externalResourceId,r.current_version_id AS versionId FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id WHERE rr.role_id=? AND r.resource_type='SKILL'",roleId);
+        List<Map<String,Object>> resources=db.queryForList("SELECT r.id,r.name,r.external_resource_id AS externalResourceId,r.current_version_id AS versionId FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id WHERE rr.role_id=? AND rr.status='ACTIVE' AND r.availability_status='ACTIVE' AND r.resource_type='SKILL'",roleId);
         for (Map<String,Object> resource:resources) {
             if(resource.get("versionId")==null){pending.add(withReason(resource,"没有当前版本"));continue;}
             Long versionId=((Number)resource.get("versionId")).longValue();
@@ -256,7 +263,7 @@ public class ExternalResourceAdminService {
         String knowledgeCategory=ExternalBulkImportService.requiredWikiCategory(request==null?null:request.knowledgeCategory());
         Map<String,Object> v=versionOfType(versionId,"DOCUMENT");
         if (request==null || request.externalRoleId()==null || request.paths()==null || request.paths().isEmpty() || request.paths().size()>50) throw bad("INVALID_REQUEST","请选择角色和文档");
-        Integer linked=db.queryForObject("SELECT COUNT(*) FROM external_role_resource WHERE role_id=? AND resource_id=?",Integer.class,request.externalRoleId(),v.get("resource_id"));
+        Integer linked=db.queryForObject("SELECT COUNT(*) FROM external_role_resource rr JOIN external_role er ON er.id=rr.role_id WHERE rr.role_id=? AND rr.resource_id=? AND rr.status='ACTIVE' AND er.status='ACTIVE'",Integer.class,request.externalRoleId(),v.get("resource_id"));
         if (linked==null || linked==0) throw bad("ROLE_RESOURCE_MISMATCH","该角色未关联此资源");
         Readiness ready=readiness(request.externalRoleId());
         if (!ready.ready()) throw bad("ROLE_SKILLS_NOT_READY","该角色的全部当前 Skill 须先导入草稿："+ready.pendingSkills());
@@ -293,7 +300,6 @@ public class ExternalResourceAdminService {
 
     private Map<String,byte[]> parseDocuments(Long versionId) {
         Map<String,Object> v=versionOfType(versionId,"DOCUMENT");
-        Map<String,byte[]> result=new LinkedHashMap<>(); Set<String> seen=new LinkedHashSet<>(); long total=0; long started=System.nanoTime();
         Path archive=null;
         try {
             archive=Files.createTempFile("external-document-preview-",".zip");
@@ -305,7 +311,17 @@ public class ExternalResourceAdminService {
                     sink.write(chunk,0,n);
                 }
             }
-            try (ZipFile zip=ZipFile.builder().setPath(archive).setCharset(StandardCharsets.UTF_8).get()) {
+            return parseDocumentArchive(archive);
+        } catch (IOException ex) {
+            throw bad("ZIP_INVALID","ZIP 内容无法解析");
+        } finally {
+            if (archive!=null) try { Files.deleteIfExists(archive); } catch (IOException ignored) { }
+        }
+    }
+
+    static Map<String,byte[]> parseDocumentArchive(Path archive) {
+        Map<String,byte[]> result=new LinkedHashMap<>(); Set<String> seen=new LinkedHashSet<>(); long total=0; long started=System.nanoTime();
+        try (ZipFile zip=ZipFile.builder().setPath(archive).setCharset(StandardCharsets.UTF_8).get()) {
             var entries=zip.getEntries(); byte[] buffer=new byte[8192]; int count=0;
             while (entries.hasMoreElements()) {
                 ZipArchiveEntry entry=entries.nextElement();
@@ -330,9 +346,9 @@ public class ExternalResourceAdminService {
                 if (entry.getCompressedSize()>0 && entry.getSize()>0 && entry.getSize()/entry.getCompressedSize()>200) throw bad("ZIP_COMPRESSION_RATIO_LIMIT","ZIP 压缩比过高");
                 if (path.toLowerCase(java.util.Locale.ROOT).endsWith(".md")) result.put(path,out.toByteArray());
             }
-            }
-        } catch (BusinessException ex) { throw ex; } catch (IOException ex) { throw bad("ZIP_INVALID","ZIP 内容无法解析"); }
-        finally { if (archive!=null) try { Files.deleteIfExists(archive); } catch (IOException ignored) { } }
+        } catch (IOException ex) {
+            throw bad("ZIP_INVALID","ZIP 内容无法解析");
+        }
         return result;
     }
 

@@ -51,7 +51,7 @@ public class KnowledgeReconcileService {
                 List<String> keys=skillLinks.stream().map(link->link.getSkill().getSkillKey()).distinct().toList();
                 List<String> stages=skillLinks.stream().map(link->link.getSkill().getDevelopmentStage()).filter(Objects::nonNull).map(Enum::name).distinct().toList();
                 boolean teamExpected=document.getTeamId()!=null;
-                var approved=document.isPlatformVisible()&&promotionStore!=null?promotionStore.platform(document.getId()):null;
+                var approved=document.isExternalPlatformVisible()&&promotionStore!=null?promotionStore.platform(document.getId()):null;
                 boolean platformExpected=approved!=null;
                 var teamState=teamExpected?vectors.documentState(document.getId(),"TEAM"):null;
                 var platformState=platformExpected?vectors.documentState(document.getId(),"PLATFORM"):null;

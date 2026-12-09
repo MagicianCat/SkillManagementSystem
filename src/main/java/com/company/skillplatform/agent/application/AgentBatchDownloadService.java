@@ -48,7 +48,8 @@ public class AgentBatchDownloadService {
             throw new BusinessException("AGENT_BUNDLE_CONTEXT_MISMATCH","Bundle target must match the Agent run context",HttpStatus.UNPROCESSABLE_ENTITY);
         String targetPlatform=runPlatform!=null?runPlatform:requestedPlatform!=null?requestedPlatform:"CODEBUDDY";
         String targetOs=runOs!=null?runOs:requestedOs!=null?requestedOs:"ANY";
-        Map<String,Long> recommended = resources!=null && "SUCCEEDED".equals(run.getStatus()) && resources.result(runKey).isPresent()
+        boolean delivered=resources!=null && "SUCCEEDED".equals(run.getStatus()) && resources.result(runKey).isPresent();
+        Map<String,Long> recommended = delivered
                 ? resources.downloadableSkills(runKey,owner,run.getSession().getKnowledgeScope())
                 : legacyRecommendation(runKey);
         Set<String> selected=skillKeys==null||skillKeys.isEmpty()?recommended.keySet():new LinkedHashSet<>(skillKeys);
@@ -56,7 +57,9 @@ public class AgentBatchDownloadService {
         List<com.company.skillplatform.version.infrastructure.entity.SkillVersionEntity> roots = new ArrayList<>();
         for(String key:selected){var version=versions.findById(recommended.get(key)).orElseThrow(()->new BusinessException("AGENT_RECOMMENDATION_INVALID","Recommended version does not exist",HttpStatus.UNPROCESSABLE_ENTITY));if(!key.equals(version.getSkill().getSkillKey())||!(version.getLifecycleStatus()==LifecycleStatus.PUBLISHED||version.getLifecycleStatus()==LifecycleStatus.DEPRECATED))throw new BusinessException("AGENT_RECOMMENDATION_INVALID","Recommended version is not downloadable",HttpStatus.UNPROCESSABLE_ENTITY);roots.add(version);}
         if (roots.isEmpty()) throw new BusinessException("AGENT_RECOMMENDATION_EMPTY", "Recommendation has no downloadable skills", HttpStatus.UNPROCESSABLE_ENTITY);
-        return bundles.createAgentBundle(roots,targetPlatform,targetOs,owner);
+        var bundle=bundles.createAgentBundle(roots,targetPlatform,targetOs,owner);
+        if(delivered) resources.scopeDeliveredBundle(runKey,bundle,run.getSession().getKnowledgeScope());
+        return bundle;
     }
 
     private Map<String,Long> legacyRecommendation(String runKey) {
@@ -122,8 +125,14 @@ public class AgentBatchDownloadService {
         String sessionOs=AgentRequestTarget.optionalOsType(run.getSession().getOsType());
         if(sessionPlatform!=null&&targetPlatform!=null&&!sessionPlatform.equals(targetPlatform)
                 ||sessionOs!=null&&targetOs!=null&&!sessionOs.equals(targetOs))throw invalidCatalog();
-        return bundles.createAgentBundle(roots,targetPlatform!=null?targetPlatform:sessionPlatform!=null?sessionPlatform:"CODEBUDDY",
+        var bundle=bundles.createAgentBundle(roots,targetPlatform!=null?targetPlatform:sessionPlatform!=null?sessionPlatform:"CODEBUDDY",
                 targetOs!=null?targetOs:sessionOs!=null?sessionOs:"ANY",owner);
+        Long role=direct==null?task.roleId():direct.roleId();
+        if (role!=null) for (var root:roots) {
+            if (bundle.items().stream().anyMatch(item -> item.root() && item.versionId().equals(root.getId())))
+                resources.scopeBundle(bundle.id(),role,root.getSkill().getId(),root.getId(),run.getSession().getKnowledgeScope(),"");
+        }
+        return bundle;
     }
 
     private BusinessException invalidCatalog() {

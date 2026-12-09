@@ -442,7 +442,7 @@ public class RetrievalPlanStore {
         return db.query("""
                 SELECT s.id,sv.id,s.skill_key,LOWER(s.display_name)
                   FROM skill s JOIN skill_version sv ON sv.id=s.latest_published_version_id
-                  WHERE s.status='ACTIVE' AND s.scope_type='PLATFORM'
+                  WHERE s.status='ACTIVE' AND s.scope_type='PLATFORM' AND s.external_source_active=1
                     AND sv.lifecycle_status IN ('PUBLISHED','DEPRECATED')
                     AND (LOCATE(LOWER(s.skill_key),?)>0 OR (CHAR_LENGTH(s.display_name)>=3 AND LOCATE(LOWER(s.display_name),?)>0))
                 """,(rs,row)->{

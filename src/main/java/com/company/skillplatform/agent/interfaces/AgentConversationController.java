@@ -8,6 +8,11 @@ import org.springframework.http.*;import org.springframework.security.access.pre
 public class AgentConversationController{
  private final AgentConversationService service;private final AgentBatchDownloadService batchDownloads;public AgentConversationController(AgentConversationService service,AgentBatchDownloadService batchDownloads){this.service=service;this.batchDownloads=batchDownloads;}
  @org.springframework.beans.factory.annotation.Autowired private com.company.skillplatform.agent.application.AgentResourceDelivery resources;
+ @GetMapping("/runs/{key}/resource-access/{item}")
+ @ResponseStatus(HttpStatus.NO_CONTENT)
+ void resourceAccess(@PathVariable String key,@PathVariable String item,Authentication auth) {
+  resources.assertResourceAccess(key,item,(Long)auth.getPrincipal());
+ }
  @GetMapping("/runs/{key}/resource-downloads/{item}")
  ResponseEntity<org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody> download(
          @PathVariable String key,@PathVariable String item,Authentication auth) {

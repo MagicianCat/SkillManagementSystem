@@ -38,6 +38,8 @@ public class WikiDocumentEntity extends BaseJpaEntity {
     public void setKnowledgeCategory(com.company.skillplatform.wiki.domain.WikiKnowledgeCategory value, IamUserEntity actor) { this.knowledgeCategory = value; this.updatedBy = actor; }
     public String getTitle() { return title; }
     public Long getTeamId() { return teamId; } public boolean isPlatformVisible() { return platformVisible; }
+    @jakarta.persistence.Column(name="external_platform_active",nullable=false) private boolean externalPlatformActive=true;
+    public boolean isExternalPlatformVisible() { return platformVisible && externalPlatformActive; }
     public String getStatus() { return status; } public WikiDocumentRevisionEntity getCurrentRevision() { return currentRevision; }
     public WikiDocumentEntity getParent() { return parent; } public String getSourceSystem() { return sourceSystem; }
     public String getSourceResourceId() { return sourceResourceId; } public String getSourceEntryPath() { return sourceEntryPath; } public Instant getDeletedAt() { return deletedAt; }

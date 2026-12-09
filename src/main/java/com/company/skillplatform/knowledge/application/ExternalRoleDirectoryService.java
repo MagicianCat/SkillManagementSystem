@@ -67,22 +67,22 @@ public class ExternalRoleDirectoryService {
                 AND CHAR_LENGTH(c.term)>1 AND
                 """+match+"""
                  AND (
-                  EXISTS (SELECT 1 FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id
+                  EXISTS (SELECT 1 FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE'
                 """+WIKI+"""
-                   WHERE rr.role_id=er.id AND d.status='ACTIVE'
+                   WHERE rr.role_id=er.id AND rr.status='ACTIVE' AND d.status='ACTIVE'
                      AND ((d.team_id IN (:teams) AND EXISTS (SELECT 1 FROM wiki_document_revision rev
                               WHERE rev.id=d.current_revision_id AND rev.document_id=d.id))
-                         OR (d.platform_visible=1 AND EXISTS (
+                         OR (d.platform_visible=1 AND d.external_platform_active=1 AND EXISTS (
                               SELECT 1 FROM wiki_platform_snapshot ps JOIN wiki_document_revision rev
                               ON rev.id=ps.approved_revision_id AND rev.document_id=d.id WHERE ps.document_id=d.id))))
-                  OR EXISTS (SELECT 1 FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id
-                """+SKILL+" WHERE rr.role_id=er.id AND "+SKILL_VISIBLE+"""
+                  OR EXISTS (SELECT 1 FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE'
+                """+SKILL+" WHERE rr.role_id=er.id AND rr.status='ACTIVE' AND "+SKILL_VISIBLE+"""
                   )
-                  OR EXISTS (SELECT 1 FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id
-                """+WIKI+ASDM+PLATFORM+" WHERE rr.role_id=er.id AND "+ASDM_VISIBLE+"""
+                  OR EXISTS (SELECT 1 FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE'
+                """+WIKI+ASDM+PLATFORM+" WHERE rr.role_id=er.id AND rr.status='ACTIVE' AND "+ASDM_VISIBLE+"""
                   )
-                  OR EXISTS (SELECT 1 FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id
-                """+ARCHIVE+" WHERE rr.role_id=er.id AND "+ARCHIVE_VISIBLE+"""
+                  OR EXISTS (SELECT 1 FROM external_role_resource rr JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE'
+                """+ARCHIVE+" WHERE rr.role_id=er.id AND rr.status='ACTIVE' AND "+ARCHIVE_VISIBLE+"""
                   )
                  ) ORDER BY er.id,c.term LIMIT 5001
                 """,args,(rs,row)->new Name(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5)));

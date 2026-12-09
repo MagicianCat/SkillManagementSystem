@@ -43,7 +43,7 @@ public class ExternalWikiRoleResolver {
                            er.id role_id, er.role_name, er.external_role_id
                     FROM wiki_document d LEFT JOIN external_resource r ON
                     """ + SOURCE_MATCH + """
-                    LEFT JOIN external_role_resource rr ON rr.resource_id=r.id
+                    LEFT JOIN external_role_resource rr ON rr.resource_id=r.id AND rr.status='ACTIVE'
                     LEFT JOIN external_role er ON er.id=rr.role_id AND er.status='ACTIVE'
                     WHERE d.id IN (:ids) AND d.status='ACTIVE' AND d.source_system IS NOT NULL
                     ORDER BY d.id, er.id

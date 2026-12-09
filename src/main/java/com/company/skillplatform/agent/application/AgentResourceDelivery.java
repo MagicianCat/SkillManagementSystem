@@ -162,7 +162,8 @@ public class AgentResourceDelivery {
 
     List<Map<String,Object>> skillRecommendations(String run) {
         var cards=new ArrayList<Map<String,Object>>();
-        for(var candidate:deliveredSkills(run)) {
+        for(var entry:deliveredSkillItems(run).entrySet()) {
+            var candidate=entry.getValue();
             db.query("""
                     SELECT s.skill_key,s.description,v.version FROM skill s JOIN skill_version v ON v.skill_id=s.id
                     WHERE s.id=? AND v.id=?
@@ -174,6 +175,8 @@ public class AgentResourceDelivery {
                 card.put("version",rs.getString("version"));
                 card.put("versionId",candidate.version());
                 card.put("detailPath",candidate.url());
+                if(candidate.role()!=null) card.put("resourceAccessPath",
+                        "/agent/runs/"+run+"/resource-access/"+entry.getKey());
                 card.put("priority","RECOMMENDED");
                 return AgentAnswerPresentation.recommendationItem(card);
             },candidate.id(),candidate.version()).forEach(cards::add);
@@ -191,26 +194,57 @@ public class AgentResourceDelivery {
         return versions;
     }
 
-    private List<Candidate> deliveredSkills(String run) {
+    void scopeDeliveredBundle(String run, com.company.skillplatform.bundle.application.BundleService.BundleView bundle,String scope) {
+        var roots=bundle.items().stream().filter(item -> item.root()).map(item -> item.versionId())
+                .collect(java.util.stream.Collectors.toSet());
+        for(var candidate:deliveredSkills(run)) {
+            if(candidate.role()!=null && roots.contains(candidate.version()))
+                scopeBundle(bundle.id(),candidate.role(),candidate.id(),candidate.version(),scope,candidate.audience());
+        }
+    }
+
+    void scopeBundle(long bundle,long role,long skill,long version,String scope,String audience) {
+        db.update("""
+                INSERT IGNORE INTO external_agent_bundle_scope(bundle_id,role_id,skill_id,version_id,knowledge_scope,audience)
+                VALUES(?,?,?,?,?,?)
+                """,bundle,role,skill,version,Objects.toString(scope,""),Objects.toString(audience,""));
+    }
+
+    private List<Candidate> deliveredSkills(String run) { return List.copyOf(deliveredSkillItems(run).values()); }
+
+    private Map<String,Candidate> deliveredSkillItems(String run) {
         var result=result(run).orElse(Map.of());
-        if(!(result.get("items") instanceof List<?> items)) return List.of();
-        var candidates=new ArrayList<Candidate>();
+        if(!(result.get("items") instanceof List<?> items)) return Map.of();
+        var candidates=new LinkedHashMap<String,Candidate>();
         for(Object row:items) {
             if(row instanceof Map<?,?> item && "SKILL".equals(item.get("type")) && item.get("itemId") instanceof String id)
-                read(run,id,"DIRECT_RESOURCE_ITEM",Candidate.class).ifPresent(candidates::add);
+                read(run,id,"DIRECT_RESOURCE_ITEM",Candidate.class).ifPresent(candidate -> candidates.put(id,candidate));
         }
         return candidates;
     }
 
-    public Download download(String run,String item,long user) {
-        String scope=db.query("""
+    public void assertResourceAccess(String run,String item,long user) {
+        String scope=ownedRunScope(run,user);
+        validate(deliveredCandidate(run,item),user,scope);
+    }
+
+    private String ownedRunScope(String run,long user) {
+        return db.query("""
                 SELECT s.knowledge_scope FROM agent_run r JOIN agent_session s ON s.id=r.session_id
                 WHERE r.run_key=? AND r.status='SUCCEEDED' AND s.owner_user_id=? AND s.status='ACTIVE'
                 """,(rs,n)->rs.getString(1),run,user).stream().findFirst().orElseThrow(AgentResourceDelivery::unavailable);
+    }
+
+    private Candidate deliveredCandidate(String run,String item) {
         var result=result(run).orElseThrow(AgentResourceDelivery::unavailable);
         if(!(result.get("items") instanceof List<?> items) || items.stream().noneMatch(row->
                 row instanceof Map<?,?> map && item.equals(map.get("itemId")))) throw unavailable();
-        Candidate c=read(run,item,"DIRECT_RESOURCE_ITEM",Candidate.class).orElseThrow(AgentResourceDelivery::unavailable);
+        return read(run,item,"DIRECT_RESOURCE_ITEM",Candidate.class).orElseThrow(AgentResourceDelivery::unavailable);
+    }
+
+    public Download download(String run,String item,long user) {
+        String scope=ownedRunScope(run,user);
+        Candidate c=deliveredCandidate(run,item);
         var document=validate(c,user,scope);
         return switch(c.kind()) {
             case "DOCUMENT" -> new Download(c.title()+".md","text/markdown",
@@ -253,7 +287,7 @@ public class AgentResourceDelivery {
         } else if("SKILL".equals(c.kind())) {
             if(c.role()==null && !Boolean.TRUE.equals(db.queryForObject("""
                     SELECT EXISTS(SELECT 1 FROM skill s JOIN skill_artifact a ON a.skill_version_id=s.latest_platform_approved_version_id
-                    WHERE s.id=? AND s.status='ACTIVE' AND s.scope_type='PLATFORM'
+                    WHERE s.id=? AND s.status='ACTIVE' AND s.scope_type='PLATFORM' AND s.external_source_active=1
                       AND a.status='AVAILABLE' AND a.skill_version_id=?)
                     """,Boolean.class,c.id(),c.version()))) throw unavailable();
         } else if("ASDM-TOOL".equals(c.kind())) {

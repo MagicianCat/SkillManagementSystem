@@ -129,7 +129,7 @@ public class ExternalAutoPublishQueue {
             long resource = number(previous, "resource_id");
             var current = lockResource(resource);
             var failed = job(id);
-            if (!sameGeneration(current, failed) || !List.of("FAILED","PARTIAL").contains(failed.get("status")))
+            if (!"ACTIVE".equals(current.get("availability_status")) || !sameGeneration(current, failed) || !List.of("FAILED","PARTIAL").contains(failed.get("status")))
                 throw new BusinessException("AUTO_JOB_RETRY_CONFLICT", "只能重试当前代次中失败或部分失败的任务", HttpStatus.CONFLICT);
             try { reserve((String)failed.get("source_system")); }
             catch (QueueFull ex) { throw new BusinessException("PUBLISH_QUEUE_FULL", "自动发布队列繁忙，请稍后重试", HttpStatus.TOO_MANY_REQUESTS); }
@@ -149,9 +149,9 @@ public class ExternalAutoPublishQueue {
                   EXISTS (SELECT 1 FROM external_import_record i WHERE i.resource_version_id=v.id
                     AND i.result='SUCCESS') AS hasImportHistory,
                   EXISTS (SELECT 1 FROM external_role_resource rr JOIN external_role er ON er.id=rr.role_id
-                    WHERE rr.resource_id=r.id AND er.status='ACTIVE') AS hasActiveRole
+                    WHERE rr.resource_id=r.id AND rr.status='ACTIVE' AND er.status='ACTIVE') AS hasActiveRole
                 FROM external_resource r JOIN external_resource_version v ON v.id=r.current_version_id
-                WHERE r.source_system=? AND r.resource_type IN ('SKILL','DOCUMENT','ASDM-TOOL') AND v.storage_status='AVAILABLE'
+                WHERE r.source_system=? AND r.availability_status='ACTIVE' AND r.resource_type IN ('SKILL','DOCUMENT','ASDM-TOOL') AND v.storage_status='AVAILABLE'
                   AND NOT EXISTS (SELECT 1 FROM external_auto_publish_job j WHERE j.resource_id=r.id AND j.generation=r.desired_generation)
                 ORDER BY r.id LIMIT ?
                 """,source,Math.max(1,Math.min(size,100)));
@@ -173,7 +173,7 @@ public class ExternalAutoPublishQueue {
                 long version=number(current,"current_version_id");
                 var role=db.query("""
                         SELECT er.id FROM external_role_resource rr JOIN external_role er ON er.id=rr.role_id
-                        WHERE rr.resource_id=? AND er.status='ACTIVE' ORDER BY er.id LIMIT 1
+                        WHERE rr.resource_id=? AND rr.status='ACTIVE' AND er.status='ACTIVE' ORDER BY er.id LIMIT 1
                         """,(rs,n)->rs.getLong(1),resource).stream().findFirst()
                         .orElseThrow(() -> new BusinessException("EXTERNAL_COMPENSATION_CONFLICT","资源没有启用的来源角色",HttpStatus.CONFLICT));
                 var stored=db.queryForMap("SELECT sha256,external_version FROM external_resource_version WHERE id=? AND storage_status='AVAILABLE'",version);
@@ -189,6 +189,41 @@ public class ExternalAutoPublishQueue {
             }
             return List.copyOf(jobs);
         });
+    }
+
+    boolean reconcileMembership(Map<String,Object> current,boolean republishDocument) {
+        String source=(String)current.get("source_system");
+        String type=(String)current.get("resource_type");
+        if (!"ACTIVE".equals(current.get("availability_status")) || !enabledFor(source)
+                || !publishes(type) || current.get("current_version_id")==null) return true;
+        long resource=number(current,"id");
+        long generation=number(current,"desired_generation");
+        Long currentId=currentJob(resource);
+        if (currentId!=null) {
+            String status=(String)job(currentId).get("status");
+            if ("RUNNING".equals(status)) return false;
+            if (List.of("PENDING","RETRY_WAIT").contains(status)) return true;
+        }
+        boolean published=current.get("published_generation") instanceof Number value && value.longValue()==generation;
+        if (published && !(republishDocument && "DOCUMENT".equals(type))) return true;
+        long version=number(current,"current_version_id");
+        var roles=db.queryForList("""
+                SELECT er.id FROM external_role_resource rr JOIN external_role er ON er.id=rr.role_id
+                WHERE rr.resource_id=? AND rr.status='ACTIVE' AND er.status='ACTIVE' ORDER BY er.id LIMIT 1
+                """,Long.class,resource);
+        if (roles.isEmpty()) return true;
+        var stored=db.queryForMap("SELECT sha256,external_version FROM external_resource_version WHERE id=?",version);
+        reserve(source);
+        if (currentId!=null) {
+            db.update("UPDATE external_resource SET desired_generation=desired_generation+1 WHERE id=?",resource);
+            generation++;
+        }
+        var snapshot=new Snapshot((String)current.get("name"),(String)current.get("description"),
+                (String)current.get("development_stage"),(String)current.get("sub_stage_key"),
+                (String)stored.get("sha256"),(String)stored.get("external_version"),false);
+        insert(resource,version,generation,type,source,(String)current.get("external_resource_id"),roles.get(0),
+                "external-membership-"+resource+"-"+generation,snapshot);
+        return true;
     }
 
     Map<String,Object> lockResource(long resource) {

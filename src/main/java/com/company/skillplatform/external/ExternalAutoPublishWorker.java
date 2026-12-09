@@ -30,6 +30,7 @@ class ExternalAutoPublishWorker {
             "ARTIFACT_BUILD_FAILED","BUILD_TASK_ALREADY_RUNNING","STORAGE_READ_FAILED","STORAGE_WRITE_FAILED","ASDM_ASSET_STORAGE_ERROR","ASDM_IMPORT_IN_PROGRESS");
     private static final int[] RETRY_DELAYS={30,120,600,1800};
     private final JdbcTemplate db;
+    @org.springframework.beans.factory.annotation.Autowired private ExternalResourceAvailabilityService availability;
     private final TransactionTemplate tx;
     private final TransactionTemplate publication;
     private final ExternalAutoPublishQueue queue;
@@ -57,6 +58,7 @@ class ExternalAutoPublishWorker {
         this.tx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.publication=new TransactionTemplate(manager);
         this.publication.setTimeout(timeout);
+        this.publication.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.queue=queue;
         this.handler=handler;
         this.workerEnabled=workerEnabled;
@@ -105,6 +107,7 @@ class ExternalAutoPublishWorker {
                 SELECT j.* FROM external_auto_publish_job j
                 WHERE ((j.status IN ('PENDING','RETRY_WAIT') AND j.next_attempt_at<=NOW(3))
                     OR (j.status='RUNNING' AND j.lease_until<=NOW(3)))
+                  AND EXISTS (SELECT 1 FROM external_resource r WHERE r.id=j.resource_id AND r.availability_status='ACTIVE')
                   AND (j.status='RUNNING' OR ((SELECT COUNT(*) FROM external_auto_publish_job a WHERE a.status='RUNNING' AND a.id<>j.id
                          AND (a.resource_type='SKILL')=(j.resource_type='SKILL'))<IF(j.resource_type='SKILL',?,?)
                   AND (SELECT COUNT(*) FROM external_auto_publish_job a WHERE a.status='RUNNING' AND a.id<>j.id
@@ -190,6 +193,7 @@ class ExternalAutoPublishWorker {
                 String state=db.queryForObject("SELECT status FROM external_auto_publish_item WHERE job_id=? AND item_key=?",String.class,id,key);
                 if ("SUCCEEDED".equals(state) || "FAILED".equals(state)) return;
                 var result=action.get();
+                availability.refreshTargets(number(job,"resource_id"));
                 db.update("""
                         UPDATE external_auto_publish_item SET status='SUCCEEDED',target_id=?,target_revision=?,build_task_id=?,
                           error_code=NULL,error_message=NULL WHERE job_id=? AND item_key=?
@@ -200,6 +204,7 @@ class ExternalAutoPublishWorker {
         } catch (ExternalAutoPublishHandler.RoleSkillsPending ex) {
             recordItemFailure(job,key,"RETRY_WAIT","ROLE_SKILLS_PENDING","等待本批接收和角色 Skill 发布完成");
         } catch (RuntimeException ex) {
+            log.warn("event=external.auto_publish.item_failed jobId={} item={} code={}",id,key,code(ex),ex);
             recordItemFailure(job,key,canRetry(job,ex)?"RETRY_WAIT":"FAILED",code(ex),message(ex));
         }
     }
@@ -217,7 +222,7 @@ class ExternalAutoPublishWorker {
     private void fence(Map<String,Object> job) {
         long id=number(job,"id");
         var resource=queue.lockResource(number(job,"resource_id"));
-        if (!ExternalAutoPublishQueue.sameGeneration(resource,job) ||
+        if (!"ACTIVE".equals(resource.get("availability_status")) || !ExternalAutoPublishQueue.sameGeneration(resource,job) ||
                 db.update("""
                         UPDATE external_auto_publish_job SET lease_until=TIMESTAMPADD(SECOND,?,NOW(3))
                         WHERE id=? AND lease_token=? AND status='RUNNING' AND lease_until>NOW(3)

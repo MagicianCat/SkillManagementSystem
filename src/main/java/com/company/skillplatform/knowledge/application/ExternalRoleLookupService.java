@@ -12,11 +12,11 @@ import org.springframework.stereotype.Service;
 public class ExternalRoleLookupService {
     private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(ExternalRoleLookupService.class);
     private static final String FROM = """
-            FROM external_role er JOIN external_role_resource rr ON rr.role_id=er.id
-            JOIN external_resource r ON r.id=rr.resource_id JOIN wiki_document d ON
+            FROM external_role er JOIN external_role_resource rr ON rr.role_id=er.id AND rr.status='ACTIVE'
+            JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE' JOIN wiki_document d ON
             """ + ExternalWikiRoleResolver.SOURCE_MATCH + """
             WHERE er.status='ACTIVE' AND d.status='ACTIVE' AND d.current_revision_id IS NOT NULL
-            AND ((d.platform_visible=1 AND EXISTS (
+            AND ((d.platform_visible=1 AND d.external_platform_active=1 AND EXISTS (
                 SELECT 1 FROM wiki_platform_snapshot ps JOIN wiki_document_revision rev
                 ON rev.id=ps.approved_revision_id AND rev.document_id=d.id WHERE ps.document_id=d.id))
               OR d.team_id IN (:teams))

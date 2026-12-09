@@ -1310,8 +1310,8 @@ public class AgentMcpConfiguration {
     private boolean skillBelongsToRole(long skillId,long roleId) {
         if(roleId==0)return true;
         return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM external_role er JOIN external_role_resource rr ON rr.role_id=er.id
-                JOIN external_resource r ON r.id=rr.resource_id AND r.resource_type='SKILL'
+                SELECT EXISTS(SELECT 1 FROM external_role er JOIN external_role_resource rr ON rr.role_id=er.id AND rr.status='ACTIVE'
+                JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE' AND r.resource_type='SKILL'
                 JOIN external_resource_version ev ON ev.resource_id=r.id
                 JOIN external_import_record ir ON ir.resource_version_id=ev.id AND ir.result='SUCCESS' AND ir.target_type='SKILL'
                 JOIN skill s ON s.id=ir.target_id AND s.latest_published_version_id=ir.draft_version_id

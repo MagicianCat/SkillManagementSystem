@@ -170,7 +170,7 @@ public class KnowledgeSearchService {
                 boolean platform=Boolean.TRUE.equals(payload.get("platformVisible"));
                 if(!Objects.equals(platform?"PLATFORM":"TEAM",payload.get("audience")))continue;
                 if(platform){
-                    if(!document.isPlatformVisible()||promotionStore==null)continue;
+                    if(!document.isExternalPlatformVisible()||promotionStore==null)continue;
                     WikiPromotionStore.PlatformSnapshot approved=promotionStore.platform(document.getId());
                     if(approved==null||approved.revisionNo()!=number(payload.get("revisionNo")).intValue()||!Objects.equals(approved.title(),payload.get("title"))||!Objects.equals(hashContent(approved.markdownContent()),payload.get("contentSha256"))||!Objects.equals(approved.knowledgeCategory(),payload.get("knowledgeCategory")))continue;
                 }else{

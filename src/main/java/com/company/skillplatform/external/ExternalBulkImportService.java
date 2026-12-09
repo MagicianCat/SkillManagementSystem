@@ -66,7 +66,7 @@ public class ExternalBulkImportService {
         return enqueue("SKILL", "DIRECT_PLATFORM", roleId, null, null, false, null, resourceIds, null, actorId);
     }
     public long enqueueAsdm(long roleId,long resourceId,long versionId,long actorId) {
-        Integer valid=db.queryForObject("SELECT COUNT(*) FROM external_role_resource rr JOIN external_role role ON role.id=rr.role_id JOIN external_resource r ON r.id=rr.resource_id WHERE rr.role_id=? AND rr.resource_id=? AND role.status='ACTIVE' AND r.resource_type='ASDM-TOOL' AND r.current_version_id=?",Integer.class,roleId,resourceId,versionId);
+        Integer valid=db.queryForObject("SELECT COUNT(*) FROM external_role_resource rr JOIN external_role role ON role.id=rr.role_id JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE' WHERE rr.role_id=? AND rr.status='ACTIVE' AND rr.resource_id=? AND role.status='ACTIVE' AND r.resource_type='ASDM-TOOL' AND r.current_version_id=?",Integer.class,roleId,resourceId,versionId);
         if(valid==null||valid!=1) throw bad("EXTERNAL_ASDM_VERSION_INVALID","ASDM 资源版本已更新或不属于当前角色");
         var state=asdm.status(versionId);
         long job=enqueue("ASDM_TOOL","REVIEW",roleId,null,null,false,null,List.of(resourceId),null,actorId);
@@ -112,7 +112,7 @@ public class ExternalBulkImportService {
         String resourceType="ASDM_TOOL".equals(kind)?"ASDM-TOOL":kind;
         List<Map<String,Object>> snapshot = db.queryForList("SELECT r.id resourceId,r.external_resource_id externalResourceId,r.source_system sourceSystem," +
                 "r.name,r.description,r.current_version_id versionId FROM external_role_resource rr " +
-                "JOIN external_resource r ON r.id=rr.resource_id WHERE rr.role_id=? AND r.resource_type=? AND r.current_version_id IS NOT NULL ORDER BY r.id", roleId, resourceType);
+                "JOIN external_resource r ON r.id=rr.resource_id AND r.availability_status='ACTIVE' WHERE rr.role_id=? AND rr.status='ACTIVE' AND r.resource_type=? AND r.current_version_id IS NOT NULL ORDER BY r.id", roleId, resourceType);
         if (resourceIds != null) {
             Set<Long> selected = new HashSet<>(resourceIds);
             if (selected.size() != resourceIds.size()) throw bad("EXTERNAL_SKILL_SELECTION_INVALID", "Skill 选择包含重复资源");
@@ -183,8 +183,8 @@ public class ExternalBulkImportService {
             List<Map<String,Object>> resources=mapper.readValue(String.valueOf(job.get("snapshot_json")), new TypeReference<>() {});
             for (Map<String,Object> resource:resources) {
                 db.update("UPDATE external_import_job SET heartbeat_at=NOW(3) WHERE id=?",id);
-                if ("SKILL".equals(job.get("kind"))) processSkill(id,actor,resource,"DIRECT_PLATFORM".equals(job.get("publication_mode")));
-                else if ("ASDM_TOOL".equals(job.get("kind"))) processAsdm(id,actor,resource);
+                if ("SKILL".equals(job.get("kind"))) processSkill(id,actor,((Number)job.get("role_id")).longValue(),resource,"DIRECT_PLATFORM".equals(job.get("publication_mode")));
+                else if ("ASDM_TOOL".equals(job.get("kind"))) processAsdm(id,actor,((Number)job.get("role_id")).longValue(),resource);
                 else processWikiResource(id,actor,job,resource,wikiCategory);
             }
             int total=db.queryForObject("SELECT COUNT(*) FROM external_import_job_item WHERE job_id=?",Integer.class,id);
@@ -200,12 +200,13 @@ public class ExternalBulkImportService {
         } finally { SecurityContextHolder.setContext(previous); }
     }
 
-    private void processSkill(long jobId,long actor,Map<String,Object> resource,boolean direct) {
+    private void processSkill(long jobId,long actor,long role,Map<String,Object> resource,boolean direct) {
         long version=((Number)resource.get("versionId")).longValue();
         long resourceId=((Number)resource.get("resourceId")).longValue();
         if (completed(jobId,resourceId,version,null)) return;
         try {
             Long target=transactions.execute(status -> {
+                requireActiveMembership(role,resourceId);
                 var preparation=imports.prepareSkillForImport(version);
                 String name=String.valueOf(resource.get("name"));
                 String key=preparation.skillKey();
@@ -250,6 +251,7 @@ public class ExternalBulkImportService {
             if (content==null) { record(jobId,resourceId,version,path,"FAILED",null,"EXTERNAL_WIKI_PATH_INVALID","所选文档不在 ZIP 中"); continue; }
             try {
                 Long target=transactions.execute(status -> {
+                    requireActiveMembership(roleId,resourceId);
                     imports.requireCurrentVersion(version,"DOCUMENT");
                     if(parentId!=null) roleWikiParents.requireEligible(roleId,teamId,parentId);
                     List<Long> skillIds=List.of();
@@ -282,18 +284,31 @@ public class ExternalBulkImportService {
         }
     }
 
-    private void processAsdm(long jobId,long actor,Map<String,Object> resource) {
+    private void processAsdm(long jobId,long actor,long role,Map<String,Object> resource) {
         long resourceId=((Number)resource.get("resourceId")).longValue();
         long version=((Number)resource.get("versionId")).longValue();
         if(completed(jobId,resourceId,version,null)) return;
         try {
-            Long current=db.queryForObject("SELECT current_version_id FROM external_resource WHERE id=?",Long.class,resourceId);
-            if(!java.util.Objects.equals(current,version)) throw bad("EXTERNAL_ASDM_VERSION_INVALID","ASDM 资源已有新版本，请使用最新卡片");
-            boolean confirmed=Boolean.TRUE.equals(resource.get("confirmUpdate"));
-            Integer expected=resource.get("expectedWikiVersionNo") instanceof Number number?number.intValue():null;
-            var result=asdm.importWiki(version,new AsdmToolImportService.ImportCommand(confirmed,expected),actor,"external-bulk-"+jobId);
+            var result=transactions.execute(tx -> {
+                requireActiveMembership(role,resourceId);
+                Long current=db.queryForObject("SELECT current_version_id FROM external_resource WHERE id=?",Long.class,resourceId);
+                if(!java.util.Objects.equals(current,version)) throw bad("EXTERNAL_ASDM_VERSION_INVALID","ASDM 资源已有新版本，请使用最新卡片");
+                boolean confirmed=Boolean.TRUE.equals(resource.get("confirmUpdate"));
+                Integer expected=resource.get("expectedWikiVersionNo") instanceof Number number?number.intValue():null;
+                return asdm.importWiki(version,new AsdmToolImportService.ImportCommand(confirmed,expected),actor,"external-bulk-"+jobId);
+            });
             record(jobId,resourceId,version,null,"SUCCESS",result.wikiDocumentId(),null,null);
         } catch(RuntimeException ex) { record(jobId,resourceId,version,null,"FAILED",null,code(ex),safe(ex.getMessage())); }
+    }
+
+    private void requireActiveMembership(long role,long resource) {
+        db.queryForObject("SELECT id FROM external_resource WHERE id=? FOR UPDATE",Long.class,resource);
+        if (!Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM external_role_resource rr
+                JOIN external_role er ON er.id=rr.role_id AND er.status='ACTIVE'
+                WHERE rr.resource_id=? AND rr.role_id=? AND rr.status='ACTIVE')
+                """,Boolean.class,resource,role)))
+            throw bad("EXTERNAL_RESOURCE_WITHDRAWN","资源已从该角色下架");
     }
 
     private boolean completed(long jobId,long resourceId,long version,String path) {
